@@ -197,6 +197,53 @@ Each trial received all 8,100,000 public events. The receiver counted all
 second core-isolated TCP `page-cache` trial. All `data` trials received both
 feeds in full.
 
+## TCP versus Quinn Raft transport
+
+On 13 December 2026, three `c6id.2xlarge` voters ran in a cluster placement
+group in `us-east-1a` on Amazon Linux 2023, kernel `6.18.65`. Both transports
+ran from the same Rust `1.100.1` release build of `9039745`. Quinn `0.11.12`
+used mutual TLS with the ring backend and one persistent, ordered stream
+per peer direction. Both transports shared the Raft framing, batching, WAL,
+and quorum acknowledgement path.
+
+The fixed leader drove the alternating rest/fill workload and voter 3
+counted both packed feeds. The cluster used fresh XFS WAL directories on
+instance-store NVMe, two-second checkpoints, a 32 MiB default UDP receive
+buffer, and `--flush-micros 200 --max-batch 4096 --spin-micros 1000`. Each
+trial measured eight million commands after a 100,000-command warmup at
+1,024 commands in flight. Within each host profile, the order was TCP,
+Quinn, Quinn, TCP, with one trial per WAL sync level in each block. The core
+isolation profile used the CPU layout above, with both transports' I/O
+workers allowed on CPUs 5 and 7.
+
+| Host profile | WAL sync | Transport | Committed commands/s | Median | p99 | p99.9 | Leader CPU ticks |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| OS defaults | `data` | TCP | 521,716 / 543,925 | 1.886 / 1.821 ms | 2.968 / 2.769 ms | 11.908 / 11.884 ms | 3,034 / 2,908 |
+| OS defaults | `data` | Quinn | 515,706 / 497,285 | 1.924 / 1.970 ms | 2.874 / 3.051 ms | 11.858 / 12.231 ms | 3,433 / 3,511 |
+| OS defaults | `page-cache` | TCP | 668,598 / 661,766 | 1.470 / 1.466 ms | 2.636 / 2.685 ms | 4.059 / 6.932 ms | 3,073 / 3,109 |
+| OS defaults | `page-cache` | Quinn | 624,878 / 627,700 | 1.559 / 1.561 ms | 2.809 / 2.788 ms | 7.091 / 4.237 ms | 3,801 / 3,762 |
+| Core isolation | `data` | TCP | 551,676 / 527,258 | 1.755 / 1.914 ms | 2.607 / 2.713 ms | 7.212 / 7.573 ms | 2,759 / 2,844 |
+| Core isolation | `data` | Quinn | 546,078 / 545,740 | 1.883 / 1.875 ms | 2.416 / 2.470 ms | 7.169 / 6.751 ms | 3,016 / 3,012 |
+| Core isolation | `page-cache` | TCP | 655,465 / 667,363 | 1.376 / 1.412 ms | 2.523 / 2.496 ms | 6.873 / 6.887 ms | 2,995 / 2,956 |
+| Core isolation | `page-cache` | Quinn | 652,270 / 599,315 | 1.592 / 1.569 ms | 2.352 / 2.698 ms | 6.048 / 9.052 ms | 3,382 / 3,652 |
+
+Each pair is shown in trial order. Latency is send-to-commit. Leader CPU
+ticks are the server's user and system time from `/proc`, including warmup.
+Loadgen and the feed receivers ran in separate processes.
+
+With `data` sync at OS defaults, Quinn lowered mean throughput 4.9%, raised
+the mean of the two p99 readings 3.3%, and used 16.9% more leader CPU time.
+With core isolation, mean throughput was 1.2% higher, mean trial p99 was
+8.2% lower, and leader CPU time rose 7.6%. With `page-cache`, mean
+throughput fell 5.8% at OS defaults and 5.4% with core isolation, while
+leader CPU time rose 22.3% and 18.2%, respectively. Keep TCP as the
+default for the durable workload.
+
+All 16 trials completed with zero command retransmits and leader redirects
+and received all 8,100,000 expected public events per trial. Fifteen trials
+received all 12,150,000 expected private events, including every Quinn
+trial. The first OS-default TCP `data` trial missed 1,056 private events.
+
 ## Background leader checkpoint serialization
 
 The matching thread cloned committed engine state and handed it to a Tokio
