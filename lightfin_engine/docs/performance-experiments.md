@@ -150,6 +150,53 @@ counted unique packet sequences across warmup and measurement and saw all
 private events in 11 trials and missed 48 in the second core isolation
 `data` trial.
 
+## TCP versus Aeron Raft transport
+
+On 13 December 2026, three `c6id.2xlarge` voters ran in a cluster placement
+group in `us-east-1a` on Amazon Linux 2023, kernel `6.18.65`. The same Rust
+1.100.1 release binary from `3be9b5a` ran TCP and Aeron. The Aeron build
+used Rusteron 0.3.8 and the Aeron 1.54.4 media driver in reliable unicast
+mode. Both transports used the same Raft messages, WAL, and quorum
+acknowledgement path.
+
+The fixed leader drove the alternating rest/fill workload and voter 3
+received both packed feeds. The trials used fresh XFS directories on
+instance-store NVMe, two-second checkpoints, a 32 MiB default UDP
+receive buffer, and `--flush-micros 200 --max-batch 4096 --spin-micros 1000`.
+Each measured trial ran eight million commands after a 100,000-command
+warmup at 1,024 commands in flight. Within each host profile, the order was
+TCP, Aeron, Aeron, TCP, with one trial per sync level in each block. The core
+isolation profile used the CPU layout above, with the Aeron worker allowed
+on CPUs 5 and 7 alongside the replication I/O workers.
+
+| Host profile | WAL sync | Transport | Committed commands/s | Median | p99 | p99.9 | Leader CPU ticks |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| OS defaults | `data` | TCP | 523,839 / 527,568 | 1.884 / 1.849 ms | 2.934 / 3.006 ms | 12.016 / 12.097 ms | 3,012 / 3,060 |
+| OS defaults | `data` | Aeron | 476,485 / 492,372 | 2.061 / 2.004 ms | 3.191 / 3.092 ms | 12.249 / 12.156 ms | 4,626 / 4,475 |
+| OS defaults | `page-cache` | TCP | 642,291 / 645,478 | 1.537 / 1.523 ms | 2.701 / 2.732 ms | 4.348 / 4.315 ms | 3,198 / 3,159 |
+| OS defaults | `page-cache` | Aeron | 687,823 / 646,768 | 1.460 / 1.483 ms | 2.465 / 2.572 ms | 4.028 / 4.476 ms | 3,723 / 3,952 |
+| Core isolation | `data` | TCP | 551,400 / 540,178 | 1.733 / 1.810 ms | 2.681 / 2.718 ms | 8.012 / 6.407 ms | 2,726 / 2,843 |
+| Core isolation | `data` | Aeron | 455,867 / 470,363 | 2.156 / 2.185 ms | 3.292 / 2.825 ms | 10.022 / 8.671 ms | 4,956 / 4,698 |
+| Core isolation | `page-cache` | TCP | 731,537 / 705,913 | 1.322 / 1.280 ms | 2.114 / 2.280 ms | 7.132 / 7.103 ms | 2,723 / 2,843 |
+| Core isolation | `page-cache` | Aeron | 692,175 / 671,657 | 1.465 / 1.528 ms | 2.237 / 2.315 ms | 7.436 / 7.388 ms | 3,665 / 3,761 |
+
+Each pair is shown in trial order. Leader CPU ticks are the server process's
+user and system time from `/proc`, including warmup and the embedded driver
+when enabled. The load generator and feed receivers run in separate
+processes.
+
+With `data` sync, Aeron reduced mean committed throughput by 7.9% at OS
+defaults and about 15% with core isolation. It used 50% and 73% more leader
+CPU time on those profiles. With `page-cache`, mean throughput rose 3.6% at
+OS defaults and fell 5.1% with core isolation. Keep TCP as the default for
+the durable workload.
+
+All 16 trials completed with zero command retransmits and leader redirects.
+Each trial received all 8,100,000 public events. The receiver counted all
+12,150,000 expected private events in 15 trials and missed 1,538 in the
+second core-isolated TCP `page-cache` trial. All `data` trials received both
+feeds in full.
+
 ## Background leader checkpoint serialization
 
 The matching thread cloned committed engine state and handed it to a Tokio
