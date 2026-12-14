@@ -182,6 +182,9 @@ main,
 .feature:not(:nth-child(3n)) {
   border-right: 1px solid var(--rule);
 }
+.feature:nth-child(n + 4) {
+  border-top: 1px solid var(--rule);
+}
 .feature__icon {
   display: inline-grid;
   place-items: center;

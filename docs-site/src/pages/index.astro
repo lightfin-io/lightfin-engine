@@ -11,8 +11,11 @@ const architecture = `${base}concepts/architecture/`;
 const api = `${base}api/lightfin_venue_sdk/index.html`;
 const canonical = new URL(base, Astro.site);
 const features = [
-  { icon: 'random', title: 'Price–time matching', text: 'Limit and protected market orders, atomic amendments, and self-trade prevention.', link: 'concepts/orders/' },
-  { icon: 'database', title: 'Durable by default', text: 'A complete record of every sequenced command, ready to replay after a restart.', link: 'concepts/architecture/#one-command-one-record' },
+  { icon: 'list-format', title: 'Limit, market, and post-only', text: 'Good-till-cancel, immediate-or-cancel, and fill-or-kill. A market order needs a protection price, and post-only rests only when it would not take.', link: 'concepts/orders/#choose-an-order-type' },
+  { icon: 'puzzle', title: 'Spot & derivs', text: 'The same books, commands, and feeds. Your ledger keeps balances for spot and positions for derivatives.', link: 'concepts/venue-integration/' },
+  { icon: 'database', title: 'Durable & recoverable', text: 'A complete record of every sequenced command. Recover from the latest checkpoint after a restart, or from a verified archive if the cluster is lost.', link: 'operations/recovery/' },
+  { icon: 'rss', title: 'Public and private feeds', text: 'Market data for the book, and account events for each owner, both published only after commit and both recoverable from a saved cursor.', link: 'reference/protocol/#track-feed-continuity' },
+  { icon: 'rocket', title: 'Venue SDK', text: 'A Rust client for your gateway, with command batching, leader discovery, and a durable outbox for retries.', link: 'guides/rust-sdk/' },
   { icon: 'code-branch', title: 'Run one node or three', text: 'Start on a laptop. Run a three-node Raft cluster when you need automatic failover.', link: 'operations/deploy/' },
 ] as const;
 ---
