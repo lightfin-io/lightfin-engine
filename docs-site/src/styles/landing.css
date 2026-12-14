@@ -7,7 +7,7 @@
   --accent: #bdcaff;
   --accent-bright: #dce5ff;
   --rule: #35414b;
-  --mono: ui-monospace, 'SF Mono', Menlo, monospace;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
   --page: min(76rem, calc(100% - clamp(2rem, 8vw, 7rem)));
 }
 
@@ -126,7 +126,7 @@ main,
 .hero h1 em {
   display: inline-block;
   color: var(--accent);
-  font-family: Georgia, 'Times New Roman', serif;
+  font-family: Georgia, "Times New Roman", serif;
   font-weight: 400;
   letter-spacing: -0.06em;
 }
@@ -173,7 +173,7 @@ main,
 .features {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin-block: clamp(3.5rem, 7vw, 6.5rem);
+  margin-block: clamp(3.5rem, 7vw, 4.5rem);
   border-block: 1px solid var(--rule);
 }
 .feature {
