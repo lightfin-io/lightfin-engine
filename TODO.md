@@ -18,12 +18,3 @@ with fills allocates a `Vec<RecordedFill>`.
 
 - Use the WAL's `append_recyclable` with a payload pool on the leader.
 - Record before/after numbers with `order_hot_path` and the EC2 loadgen run.
-
-## Scale past one matching core
-
-The replication throughput plan deferred sharding to this list. One leader
-matches every market, so a hot market or a pathological sweep stalls the
-others.
-
-- Design market-sharded engine groups: one WAL and Raft group per shard,
-  gateway routing by market, and per-shard feeds and recovery cursors.

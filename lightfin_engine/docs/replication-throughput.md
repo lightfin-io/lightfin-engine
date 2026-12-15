@@ -282,8 +282,8 @@ Exit: README/replication docs match reality; all suites green.
   split-brain (two primaries both acking = double-fills).
 - Option B (explicit sequencer + primary/backup with consensus demoted to a
   control-plane lease). Revisit only if A1-A4 do not reach the target.
-- Sharding by market across engine instances (that is the separate
-  "scaling past one core" track in `TODO.md`).
+- Sharding by market across engine instances is covered by the
+  [market sharding design](market-sharding.md).
 
 ## Open questions
 
