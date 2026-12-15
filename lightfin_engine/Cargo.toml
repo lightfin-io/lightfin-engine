@@ -7,7 +7,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2024"
 license = "Proprietary: free for educational/personal use; commercial use requires a paid license"
-repository = "https://github.com/USER/lightfin"
+repository = "https://github.com/lightfin-io/lightfin-engine"
 description = "A low-latency financial order matching engine"
 
 [workspace.dependencies]
