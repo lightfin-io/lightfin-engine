@@ -23,6 +23,8 @@ cp lightfin_engine/config/venue.example.toml "$HOME/lightfin-deploy/venue.toml"
 
 In `inventory.yml`, set the SSH username, the three voters' private IP addresses, and their WAL filesystem UUIDs. The inventory defaults to XFS. Set `lightfin_wal_fstype: ext4` for any voter with an ext4 filesystem. In `venue.toml`, set the venue identity, bootstrap markets, and trusted gateway grants. Use the same venue config across all voters and keep the venue identity and bootstrap market definitions consistent with the persisted history. [Example inventory](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/deploy/ansible/inventory.example.yml) · [Venue configuration example](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/config/venue.example.toml)
 
+Set the top-level `health_sources` list in `venue.toml` to include all three voter private IPs. Ansible runs its health checks from a voter. Include the IPs of any other health clients, such as the admin dashboard and gateways that use health for leader discovery. Add `127.0.0.1` or `::1` if you probe over loopback.
+
 ## Build and deploy
 
 Build the engine and its read-only health probe from the revision you want to deploy. Use a build machine that matches the voters' Ubuntu release and CPU architecture. Install the build tools and a current Rust toolchain. [Rust installation guide](https://rust-lang.org/tools/install/)
@@ -53,7 +55,7 @@ The service uses `--sync-level data` for WAL durability. The server defaults for
 
 ## Upgrade one voter at a time
 
-Confirm that the two versions can replicate together and read the existing WAL and snapshots. Keep the previous binaries available. Use the same playbook and select exactly one voter by its inventory name. Start with a follower and let each invocation finish before running the next.
+Confirm that the two versions can replicate together and read the existing WAL and snapshots. Ensure each voter's installed venue config allows health probes from all three voter private IPs. Keep the previous binaries available. Use the same playbook and select exactly one voter by its inventory name. Start with a follower and let each invocation finish before running the next.
 
 ```bash
 ansible-playbook -i "$HOME/lightfin-deploy/inventory.yml" \

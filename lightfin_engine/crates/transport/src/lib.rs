@@ -6,8 +6,9 @@
 //! in-order command to the single engine writer, and emits responses whose
 //! WAL sequence is committed. All per-command storage is preallocated.
 
+use std::collections::HashSet;
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 
 use engine::{
     AccountId, AmendOrder, CancelOrder, Command, CommandId, Disposition, Engine, EngineError,
@@ -71,6 +72,7 @@ pub struct TransportCounters {
     pub malformed_datagrams: u64,
     pub oversized_datagrams: u64,
     pub unauthorized_requests: u64,
+    pub refused_health_probes: u64,
     pub commands_submitted: u64,
     pub duplicate_commands: u64,
     pub gaps_rejected: u64,
@@ -122,6 +124,8 @@ pub struct UdpServer {
     socket: UdpSocket,
     engine: Engine,
     gateway_access: GatewayAccess,
+    health_sources: HashSet<IpAddr>,
+    allow_loopback_health: bool,
     config: UdpServerConfig,
     pending: Vec<PendingResponse>,
     receive: udp::RecvBatch,
@@ -180,9 +184,21 @@ impl UdpServer {
         if buffers.recv_buffer_size()? < config.socket_buffer_bytes {
             let _ = buffers.set_recv_buffer_size(config.socket_buffer_bytes);
         }
+        let venue = engine.venue();
+        let health_sources = match &venue.health_sources {
+            Some(sources) => sources.iter().map(|ip| ip.to_canonical()).collect(),
+            None => venue
+                .gateways
+                .iter()
+                .flat_map(|gateway| &gateway.source_ips)
+                .map(|ip| ip.to_canonical())
+                .collect(),
+        };
         Ok(Self {
             socket,
-            gateway_access: GatewayAccess::new(&engine.venue().gateways),
+            gateway_access: GatewayAccess::new(&venue.gateways),
+            health_sources,
+            allow_loopback_health: venue.health_sources.is_none(),
             engine,
             config,
             pending: Vec::with_capacity(config.pending_capacity),
@@ -420,6 +436,12 @@ impl UdpServer {
         Some((frame, source))
     }
 
+    fn allows_health(&self, source: IpAddr) -> bool {
+        let source = source.to_canonical();
+        (self.allow_loopback_health && source.is_loopback())
+            || self.health_sources.contains(&source)
+    }
+
     fn handle_frame(
         &mut self,
         frame: wire::Frame<wire::Request>,
@@ -427,6 +449,10 @@ impl UdpServer {
         now_millis: u64,
     ) {
         if matches!(frame.message, wire::Request::Health) {
+            if !self.allows_health(source.ip()) {
+                self.counters.refused_health_probes += 1;
+                return;
+            }
             let health = self.engine_health();
             return self.send_immediate(
                 source,
@@ -704,9 +730,8 @@ impl UdpServer {
         )
     }
 
-    /// Sends one response now. A refused send is counted and dropped: the
-    /// destination is the datagram's claimed source, which an unauthenticated
-    /// health request controls, so its failure must never stop the server.
+    /// Sends one response now. The destination comes from the incoming
+    /// datagram, so a failed send is counted and dropped.
     fn send_immediate(&mut self, destination: SocketAddr, frame: wire::Frame<wire::Response>) {
         let len = wire::encode_response(&frame, &mut self.send_buffer)
             .expect("a typed response always fits the protocol maximum");
@@ -920,12 +945,13 @@ mod tests {
     use super::*;
     use engine::{EngineConfig, VenueConfig};
 
-    #[test]
-    fn an_unsendable_source_is_counted_rather_than_failing_the_server() {
-        let dir = tempfile::tempdir().unwrap();
-        let venue = VenueConfig::parse(
-            r#"
-venue_id = "send-errors"
+    const VENUE: &str = r#"
+venue_id = "transport-unit-tests"
+
+[[gateway]]
+venue_id = 7
+source_ips = ["::ffff:192.0.2.7"]
+permissions = ["trading"]
 
 [[market]]
 id = 1
@@ -935,25 +961,48 @@ lot_size = "0.0001"
 min_order_size = "0.0001"
 max_orders = 8
 max_price_levels = 4
-"#,
-        )
-        .unwrap();
-        let engine = Engine::open(EngineConfig::new(dir.path(), venue)).unwrap();
-        let mut server =
-            UdpServer::bind("127.0.0.1:0", engine, UdpServerConfig::default()).unwrap();
+"#;
 
-        // Health is answered before any gateway check, so its destination is
-        // whatever source a datagram claims. A loopback socket cannot reach
-        // the broadcast address.
-        let spoofed: SocketAddr = "255.255.255.255:9".parse().unwrap();
-        server.handle_frame(
+    fn server(dir: &std::path::Path, venue: VenueConfig) -> UdpServer {
+        let engine = Engine::open(EngineConfig::new(dir, venue)).unwrap();
+        UdpServer::bind("127.0.0.1:0", engine, UdpServerConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn health_sources_default_to_gateway_and_loopback_ips() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), VenueConfig::parse(VENUE).unwrap());
+        for allowed in ["127.0.0.2", "::1", "::ffff:127.0.0.1", "192.0.2.7"] {
+            assert!(server.allows_health(allowed.parse().unwrap()), "{allowed}");
+        }
+        assert!(!server.allows_health("192.0.2.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn explicit_health_sources_replace_gateway_and_loopback_ips() {
+        let dir = tempfile::tempdir().unwrap();
+        let venue =
+            VenueConfig::parse(&format!("health_sources = [\"192.0.2.8\"]\n{VENUE}")).unwrap();
+        let server = server(dir.path(), venue);
+        assert!(server.allows_health("::ffff:192.0.2.8".parse().unwrap()));
+        for denied in ["127.0.0.1", "::1", "192.0.2.7"] {
+            assert!(!server.allows_health(denied.parse().unwrap()), "{denied}");
+        }
+    }
+
+    #[test]
+    fn an_unsendable_source_is_counted_rather_than_failing_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = server(dir.path(), VenueConfig::parse(VENUE).unwrap());
+
+        // The socket has no permission to send to broadcast addresses.
+        server.send_immediate(
+            "255.255.255.255:9".parse().unwrap(),
             wire::Frame {
                 venue_id: 0,
                 sequence: 0,
-                message: wire::Request::Health,
+                message: wire::Response::ProtocolError(wire::ProtocolErrorCode::Unauthorized),
             },
-            spoofed,
-            0,
         );
 
         let counters = server.counters();

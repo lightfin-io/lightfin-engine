@@ -41,6 +41,10 @@ pub struct VenueConfig {
     /// Gateway grants for the trusted command and recovery planes. These can change without changing WAL identity.
     #[serde(rename = "gateway", default)]
     pub gateways: Vec<GatewayConfig>,
+    /// Allowed UDP health probe sources. If omitted, allow gateway IPs and
+    /// loopback. An explicit empty list disables health replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_sources: Option<Vec<IpAddr>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,13 +140,18 @@ impl VenueConfig {
                 )));
             }
             for source in &gateway.source_ips {
-                let ip = source.to_canonical();
-                if ip.is_unspecified() || ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
-                {
+                if !is_unicast_source(*source) {
                     return Err(ConfigError::InvalidGateway(format!(
                         "gateway {id} requires a unicast source IP, got {source}"
                     )));
                 }
+            }
+        }
+        for &source in self.health_sources.iter().flatten() {
+            if !is_unicast_source(source) {
+                return Err(ConfigError::InvalidVenue(format!(
+                    "health_sources requires unicast source IPs, got {source}"
+                )));
             }
         }
 
@@ -165,6 +174,11 @@ impl VenueConfig {
         }
         Ok(())
     }
+}
+
+fn is_unicast_source(source: IpAddr) -> bool {
+    let ip = source.to_canonical();
+    !ip.is_unspecified() && !ip.is_multicast() && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
 }
 
 impl Market {
@@ -345,6 +359,17 @@ permissions = ["trading"]
             assert!(matches!(
                 VenueConfig::parse(&format!("{MINIMAL}{grant}")),
                 Err(ConfigError::InvalidGateway(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn health_sources_requires_unicast_ip_addresses() {
+        for invalid in ["::", "::ffff:0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+            let config = format!("health_sources = [\"{invalid}\"]\n{MINIMAL}");
+            assert!(matches!(
+                VenueConfig::parse(&config),
+                Err(ConfigError::InvalidVenue(_))
             ));
         }
     }

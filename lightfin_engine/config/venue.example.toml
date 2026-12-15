@@ -13,6 +13,11 @@
 
 venue_id = "example-venue"
 
+# Omit health_sources to allow gateway source IPs and loopback. An explicit
+# list replaces that default, and [] disables replies. For a cluster, include
+# every voter private IP and any other monitoring clients that need to probe.
+# health_sources = ["10.20.0.11", "10.20.0.12", "10.20.0.13", "127.0.0.1"]
+
 # Local load generator (1) and venue examples (7 and 8).
 # Use separate source IPs and narrow grants when deploying real gateways.
 [[gateway]]

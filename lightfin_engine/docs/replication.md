@@ -273,7 +273,9 @@ to restore service. [systemd unit start limits](https://www.freedesktop.org/soft
 ### Check cluster health
 
 The playbook installs the read-only `lightfin-health` probe. Run it from a
-voter against each of the three private UDP endpoints.
+voter against each of the three private UDP endpoints. Include all three
+voter private IPs in the top-level `health_sources` list on every voter so
+the playbook can run the probe from any voter.
 
 ```sh
 lightfin-health 192.0.2.11:9000

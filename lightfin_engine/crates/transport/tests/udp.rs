@@ -814,6 +814,55 @@ fn health_is_unsequenced_and_reports_the_durable_engine_head() {
 }
 
 #[test]
+fn disabled_health_probes_are_counted_and_receive_no_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = engine_config(dir.path());
+    config.venue = VenueConfig::parse(&format!("health_sources = []\n{VENUE}")).unwrap();
+    let mut server = UdpServer::bind(
+        "127.0.0.1:0",
+        Engine::open(config).unwrap(),
+        UdpServerConfig::default(),
+    )
+    .unwrap();
+    let client = venue();
+    let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
+    let len = encode_request(
+        &Frame {
+            venue_id: 0,
+            sequence: 0,
+            message: Request::Health,
+        },
+        &mut bytes,
+    )
+    .unwrap();
+    client
+        .send_to(&bytes[..len], server.local_addr().unwrap())
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.poll(0).unwrap().received == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "server did not receive the probe"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        client.recv_from(&mut bytes).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let counters = server.counters();
+    assert_eq!(counters.refused_health_probes, 1);
+    assert_eq!(counters.unauthorized_requests, 0);
+    assert_eq!(counters.responses_sent, 0);
+    assert_eq!(counters.responses_dropped, 0);
+    assert!(matches!(
+        exchange(&mut server, &client, resting_sell(1, 1)).message,
+        Response::Committed { .. }
+    ));
+}
+
+#[test]
 fn zero_venue_and_sequence_are_refused_without_touching_state() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = server(dir.path());

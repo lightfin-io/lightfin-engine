@@ -51,14 +51,18 @@ Use separate source IPs and stream IDs for gateways with different privileges.
 Processes sharing an IP share the grants for that address. Use a private
 network that enforces source IP ownership. Lightfin checks the peer IP
 and the configured grants. Venue gateways enforce user entitlements.
-Health probes are available from any source that can reach the command socket.
 
 A denied UDP command receives `ProtocolError { Unauthorized }` (7) from any
 node, with no change to the sequence or WAL. TCP recovery returns
-`RecoveryError { Unauthorized }`. An empty gateway list allows health probes
-only. Configure identical grants on all voters so they
-enforce the same policy across failover. Grant changes take effect at process
-startup and can use the existing WAL and sequence streams.
+`RecoveryError { Unauthorized }`. Configure identical grants on all voters so
+they enforce the same policy across failover. Grant changes take effect at
+process startup and can use the existing WAL and sequence streams.
+
+Health probes use the source IP alone. If the top-level `health_sources` field
+is omitted, Lightfin allows the configured gateway source IPs and loopback
+addresses. An explicit list of IP addresses replaces that default. Use
+`health_sources = []` to disable replies. Each refused probe increments
+`refused_health_probes` and is dropped silently.
 
 ## Framing
 

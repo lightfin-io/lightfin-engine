@@ -28,7 +28,7 @@ impl GatewayAccess {
             Request::ListMarket(_) | Request::SetMarketStatus { .. } => {
                 GatewayPermission::MarketAdministration
             }
-            Request::Health => return true,
+            Request::Health => return false,
         };
         self.allows(VenueId(frame.venue_id), source, permission)
     }

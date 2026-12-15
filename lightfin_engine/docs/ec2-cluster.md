@@ -151,7 +151,8 @@ the three private IP addresses and the XFS filesystem UUIDs, and set
 `ansible_user: ec2-user`. The control machine needs SSH access, for example
 through a private route or a bastion. Set `lightfin_socket_buffer_bytes: 268435456`
 under the voter group's variables to match the benchmark's UDP socket ceilings.
-Keep the edited `venue.toml` next to the inventory.
+Keep the edited `venue.toml` next to the inventory. Include all three voter
+private IPs in its top-level `health_sources` list for the cluster health checks.
 
 From the repository root on the control machine, run the standard playbook.
 

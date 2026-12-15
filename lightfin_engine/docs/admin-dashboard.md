@@ -4,6 +4,8 @@
 JSON API from the same cache. Run it on operations
 infrastructure with private UDP access to the voter command addresses. The
 collector sends at most one unsequenced health request per voter each pass.
+Include the collector's source IP in each voter's `health_sources` list
+when configuring health access.
 Use `--poll-seconds` to change the default five-second pause between passes.
 The collector reads checkpoint,
 projection, and optional market catalog reports from local files on the

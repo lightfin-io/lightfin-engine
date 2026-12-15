@@ -58,7 +58,7 @@ const STATS_SECS: u64 = 5;
 #[derive(Debug, Parser)]
 #[command(name = "lightfin", version, about)]
 struct Args {
-    /// Venue topology and command-plane gateway grants.
+    /// Venue topology, gateway grants, and health probe sources.
     #[arg(long, default_value = "config/venue.example.toml")]
     config: PathBuf,
 
@@ -344,6 +344,7 @@ fn run_local(mut server: UdpServer, args: &Args, shutdown: &AtomicBool) -> anyho
                 gaps = counters.gaps_rejected,
                 malformed = counters.malformed_datagrams,
                 unauthorized = counters.unauthorized_requests,
+                refused_health_probes = counters.refused_health_probes,
                 "checkpoint",
             );
         }
@@ -604,6 +605,7 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
                 duplicates = counters.duplicate_commands,
                 gaps = counters.gaps_rejected,
                 unauthorized = counters.unauthorized_requests,
+                refused_health_probes = counters.refused_health_probes,
                 sent = counters.responses_sent,
                 dropped = counters.responses_dropped,
                 send_errors = counters.send_errors,

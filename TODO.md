@@ -28,16 +28,6 @@ up to 64 MiB per connection. The deploy guide relies on network rules alone.
   per cluster.
 - Cap concurrent inbound connections per peer ID and drop superseded ones.
 
-## Restrict command-plane health probes
-
-`Health` is answered before the gateway check, to any source. The response
-reveals leadership, term, and WAL positions, and it is sent to whatever source
-address the datagram claims. Send failures no longer stop the server, but the
-probe is still a small reflection and disclosure surface.
-
-- Add a `health_sources` allow-list to the venue config (defaulting to the
-  gateway IPs plus loopback), and count refused probes.
-
 ## Remove per-command allocations from the ack path
 
 Each command allocates an `Arc<[u8]>` for its WAL payload, and each placement
