@@ -194,6 +194,7 @@ pub struct ReplicaDriver {
     storage: WalStorage,
     replacement: Option<VoterReplacement>,
     waiting_for_snapshot: bool,
+    recovery_commit: u64,
     joint_membership: bool,
     bootstrap_campaign: bool,
     tick_interval: Duration,
@@ -265,6 +266,7 @@ impl ReplicaDriver {
         };
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let node = RawNode::new(&raft_config, storage.clone(), &logger)?;
+        let recovery_commit = storage.recovery_commit();
         let membership = node.raft.prs().conf().to_conf_state();
         let waiting_for_snapshot = config
             .replacement
@@ -281,7 +283,7 @@ impl ReplicaDriver {
             let storage_matches = if waiting_for_snapshot {
                 membership.voters.is_empty() && storage.last_log_index() == 0
             } else {
-                (unfinished || promoted) && storage.last_log_index() > 0
+                (unfinished || promoted) && (storage.last_log_index() > 0 || recovery_commit > 0)
             };
             if plan.retiring == 0
                 || plan.joining == 0
@@ -316,6 +318,7 @@ impl ReplicaDriver {
             storage,
             replacement: config.replacement,
             waiting_for_snapshot,
+            recovery_commit,
             joint_membership: !membership.voters_outgoing.is_empty(),
             bootstrap_campaign: config.bootstrap_campaign,
             tick_interval: config.tick_interval,
@@ -360,16 +363,22 @@ impl ReplicaDriver {
     async fn poll_inner(&mut self) -> Result<Vec<CommittedEntry>, DriverError> {
         let poll_start = Instant::now();
         self.counters.polls.fetch_add(1, Ordering::Relaxed);
-        while self.last_tick.elapsed() >= self.tick_interval {
-            self.node.tick();
-            self.last_tick += self.tick_interval;
+        let recovering = self.node.raft.raft_log.committed < self.recovery_commit;
+        if recovering {
+            self.last_tick = poll_start;
+        } else {
+            while self.last_tick.elapsed() >= self.tick_interval {
+                self.node.tick();
+                self.last_tick += self.tick_interval;
+            }
         }
 
         // Bootstrap accelerator only: campaign while the cluster is still
         // leaderless (no self- or peer-leadership yet). Once any leader
         // exists this stops, so it never competes with an ordinary election
         // or a failover - those run entirely off the randomized timeout.
-        if self.bootstrap_campaign
+        if !recovering
+            && self.bootstrap_campaign
             && self.node.raft.state == StateRole::Follower
             && self.node.raft.promotable()
             && self.node.raft.leader_id == 0
@@ -388,6 +397,9 @@ impl ReplicaDriver {
                 continue;
             }
             let kind = message.get_msg_type();
+            if recovering && kind == MessageType::MsgTimeoutNow {
+                continue;
+            }
             if self.waiting_for_snapshot
                 && kind == MessageType::MsgSnapshot
                 && !message
@@ -402,7 +414,7 @@ impl ReplicaDriver {
                 continue;
             }
             if kind == MessageType::MsgPropose
-                || (!self.node.raft.promotable()
+                || ((recovering || !self.node.raft.promotable())
                     && matches!(
                         kind,
                         MessageType::MsgRequestVote | MessageType::MsgRequestPreVote

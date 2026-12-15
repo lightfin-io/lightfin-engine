@@ -11,7 +11,7 @@
 //! agree.
 
 use std::fs;
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
@@ -22,8 +22,8 @@ const INDEX_BYTES: usize = 8;
 const TERM_BYTES: usize = 8;
 const KIND_BYTES: usize = 1;
 const CRC_BYTES: usize = 4;
-pub(crate) const ENTRY_HEADER_BYTES: u64 =
-    (LEN_BYTES + INDEX_BYTES + TERM_BYTES + KIND_BYTES + CRC_BYTES) as u64;
+const ENTRY_HEADER_LEN: usize = LEN_BYTES + INDEX_BYTES + TERM_BYTES + KIND_BYTES + CRC_BYTES;
+pub(crate) const ENTRY_HEADER_BYTES: u64 = ENTRY_HEADER_LEN as u64;
 pub(crate) const MAX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 
 /// What a log entry's payload means to the state machine.
@@ -67,6 +67,38 @@ pub(crate) enum ReadOutcome {
     Truncated,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum InvalidEntry {
+    #[error("wal entry crc mismatch")]
+    Checksum,
+    #[error("unknown wal entry kind {0}")]
+    Kind(u8),
+}
+
+struct EntryHeader {
+    len: usize,
+    index: u64,
+    term: u64,
+    kind: u8,
+    crc: u32,
+}
+
+impl EntryHeader {
+    fn decode(bytes: &[u8; ENTRY_HEADER_LEN]) -> Self {
+        let (len, rest) = bytes.split_first_chunk::<LEN_BYTES>().unwrap();
+        let (index, rest) = rest.split_first_chunk::<INDEX_BYTES>().unwrap();
+        let (term, rest) = rest.split_first_chunk::<TERM_BYTES>().unwrap();
+        let (kind, crc) = rest.split_first_chunk::<KIND_BYTES>().unwrap();
+        Self {
+            len: u32::from_le_bytes(*len) as usize,
+            index: u64::from_le_bytes(*index),
+            term: u64::from_le_bytes(*term),
+            kind: kind[0],
+            crc: u32::from_le_bytes(crc.try_into().unwrap()),
+        }
+    }
+}
+
 pub(crate) enum HeaderOutcome {
     Valid,
     /// The file ends before a complete magic - a crash between segment
@@ -103,15 +135,21 @@ pub(crate) fn read_segment_header<R: Read>(r: &mut R) -> io::Result<HeaderOutcom
 }
 
 pub(crate) fn read_entry<R: Read>(r: &mut R) -> io::Result<ReadOutcome> {
-    let mut len_buf = [0u8; LEN_BYTES];
-    let len_bytes_read = read_up_to(r, &mut len_buf)?;
-    if len_bytes_read == 0 {
+    let mut bytes = [0; ENTRY_HEADER_LEN];
+    let header_bytes = read_up_to(r, &mut bytes)?;
+    if header_bytes == 0 {
         return Ok(ReadOutcome::Eof);
     }
-    if len_bytes_read < LEN_BYTES {
+    if header_bytes < ENTRY_HEADER_LEN {
         return Ok(ReadOutcome::Truncated);
     }
-    let len = u32::from_le_bytes(len_buf) as usize;
+    let EntryHeader {
+        len,
+        index,
+        term,
+        kind,
+        crc,
+    } = EntryHeader::decode(&bytes);
     if len > MAX_ENTRY_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -119,45 +157,23 @@ pub(crate) fn read_entry<R: Read>(r: &mut R) -> io::Result<ReadOutcome> {
         ));
     }
 
-    let mut index_buf = [0u8; INDEX_BYTES];
-    if read_up_to(r, &mut index_buf)? < INDEX_BYTES {
-        return Ok(ReadOutcome::Truncated);
-    }
-    let mut term_buf = [0u8; TERM_BYTES];
-    if read_up_to(r, &mut term_buf)? < TERM_BYTES {
-        return Ok(ReadOutcome::Truncated);
-    }
-    let mut kind_buf = [0u8; KIND_BYTES];
-    if read_up_to(r, &mut kind_buf)? < KIND_BYTES {
-        return Ok(ReadOutcome::Truncated);
-    }
-    let mut crc_buf = [0u8; CRC_BYTES];
-    if read_up_to(r, &mut crc_buf)? < CRC_BYTES {
-        return Ok(ReadOutcome::Truncated);
-    }
-
     let mut payload = vec![0u8; len];
     if read_up_to(r, &mut payload)? < len {
         return Ok(ReadOutcome::Truncated);
     }
 
-    let expected_crc = u32::from_le_bytes(crc_buf);
-    if entry_crc(&index_buf, &term_buf, kind_buf[0], &payload) != expected_crc {
+    if entry_crc(&index.to_le_bytes(), &term.to_le_bytes(), kind, &payload) != crc {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "wal entry crc mismatch (mid-file corruption, not a clean truncation)",
+            InvalidEntry::Checksum,
         ));
     }
-    let Some(kind) = EntryKind::from_byte(kind_buf[0]) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unknown wal entry kind {}", kind_buf[0]),
-        ));
-    };
+    let kind = EntryKind::from_byte(kind)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, InvalidEntry::Kind(kind)))?;
 
     Ok(ReadOutcome::Entry(WalEntry {
-        index: u64::from_le_bytes(index_buf),
-        term: u64::from_le_bytes(term_buf),
+        index,
+        term,
         kind,
         payload,
     }))
@@ -210,18 +226,21 @@ pub(crate) fn list_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, WalError>
     Ok(segments)
 }
 
-/// Scans every segment, repairs incomplete entry (or header) tails left by a
-/// crash, validates sequence continuity, and returns the highest entry.
+/// Repairs torn tails, validates sequence continuity, and returns the
+/// highest entry. Fully framed CRC and kind failures are repairable only
+/// in the last segment and only if no intact frame follows them.
 ///
 /// Older versions could create a later segment after reopening a truncated
 /// one, so repair continues across segment boundaries instead of assuming a
 /// partial entry can only occur in the numerically last file.
 pub(crate) fn repair_tail_and_max_seq(dir: &Path) -> Result<Option<(u64, u64)>, WalError> {
     let mut max: Option<(u64, u64)> = None;
-    for (_, path) in list_segments(dir)? {
-        let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    let segments = list_segments(dir)?;
+    for (position, (start, path)) in segments.iter().enumerate() {
+        let last = position + 1 == segments.len();
+        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
         let mut reader = BufReader::new(file);
-        match read_segment_header(&mut reader).map_err(|error| entry_error(&path, error))? {
+        match read_segment_header(&mut reader).map_err(|error| entry_error(path, error))? {
             HeaderOutcome::Valid => {}
             HeaderOutcome::Empty => continue,
             HeaderOutcome::Truncated => {
@@ -236,8 +255,8 @@ pub(crate) fn repair_tail_and_max_seq(dir: &Path) -> Result<Option<(u64, u64)>, 
         }
         let mut valid_len = reader.stream_position()?;
         loop {
-            match read_entry(&mut reader).map_err(|error| entry_error(&path, error))? {
-                ReadOutcome::Entry(entry) => {
+            let damage = match read_entry(&mut reader) {
+                Ok(ReadOutcome::Entry(entry)) => {
                     if let Some((previous, _)) = max {
                         let expected =
                             previous.checked_add(1).ok_or(WalError::SequenceExhausted)?;
@@ -253,22 +272,80 @@ pub(crate) fn repair_tail_and_max_seq(dir: &Path) -> Result<Option<(u64, u64)>, 
                     }
                     max = Some((entry.index, entry.term));
                     valid_len = reader.stream_position()?;
+                    continue;
                 }
-                ReadOutcome::Eof => break,
-                ReadOutcome::Truncated => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        valid_len,
-                        "repairing truncated wal entry tail"
-                    );
-                    reader.get_ref().set_len(valid_len)?;
-                    reader.get_ref().sync_data()?;
-                    break;
+                Ok(ReadOutcome::Eof) => break,
+                Ok(ReadOutcome::Truncated) => None,
+                Err(error) if last && error.get_ref().is_some_and(|e| e.is::<InvalidEntry>()) => {
+                    Some(error)
                 }
+                Err(error) => return Err(entry_error(path, error)),
+            };
+            let missing = max.map_or(*start, |(index, _)| index.saturating_add(1));
+            if has_entry_after(&mut reader, valid_len, missing)? {
+                return Err(WalError::Corrupt {
+                    path: path.clone(),
+                    reason: format!("invalid entry at byte {valid_len} followed by a valid entry"),
+                });
             }
+            tracing::warn!(
+                path = %path.display(),
+                valid_len,
+                error = ?damage,
+                "repairing torn wal entry tail"
+            );
+            reader.get_ref().set_len(valid_len)?;
+            reader.get_ref().sync_data()?;
+            break;
         }
     }
     Ok(max)
+}
+
+/// Looks for a later intact frame without using the damaged entry's length.
+/// A candidate must fit in the file and have an index within the number of
+/// entries that could fit in the suffix. This avoids reading arbitrary
+/// payloads at offsets that cannot be WAL entry boundaries.
+fn has_entry_after(
+    reader: &mut BufReader<fs::File>,
+    damaged: u64,
+    missing: u64,
+) -> io::Result<bool> {
+    let end = reader.get_ref().metadata()?.len();
+    let max_index = missing.saturating_add((end - damaged) / ENTRY_HEADER_BYTES);
+    let mut base = damaged + 1;
+    let mut bytes = [0; 8192 + ENTRY_HEADER_LEN - 1];
+    while end - base >= ENTRY_HEADER_BYTES {
+        reader.seek(SeekFrom::Start(base))?;
+        let read = read_up_to(reader, &mut bytes)?;
+        for (offset, candidate) in bytes[..read]
+            .array_windows::<ENTRY_HEADER_LEN>()
+            .enumerate()
+        {
+            let header = EntryHeader::decode(candidate);
+            let position = base + offset as u64;
+            if header.index <= missing
+                || header.index > max_index
+                || EntryKind::from_byte(header.kind).is_none()
+                || header.len > MAX_ENTRY_BYTES
+                || header.len as u64 > end - position - ENTRY_HEADER_BYTES
+            {
+                continue;
+            }
+            reader.seek(SeekFrom::Start(position))?;
+            match read_entry(reader) {
+                Ok(ReadOutcome::Entry(_)) => return Ok(true),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if read < bytes.len() {
+            break;
+        }
+        base += (read - ENTRY_HEADER_LEN + 1) as u64;
+    }
+    Ok(false)
 }
 
 /// Removes every entry with `index >= from_index` from the durable log: later

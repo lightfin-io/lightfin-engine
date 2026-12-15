@@ -727,6 +727,91 @@ async fn a_follower_checkpoints_at_the_commit_index_and_restarts_from_it() {
 }
 
 #[tokio::test]
+async fn a_replica_refetches_its_torn_committed_tail_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let addresses: Vec<(u64, SocketAddr)> =
+        [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
+    let mut cluster = boot_cluster(root.path(), &addresses).await;
+    let sequence = cluster
+        .commit_on_leader(1, resting_bid(cmd(1, 1), SELLER, 10))
+        .await
+        .sequence;
+    let old_term = cluster.node(1).driver.term();
+    let dir = cluster.remove(2).await;
+    assert_eq!(wal::read_hard_state(&dir).unwrap().commit, sequence);
+
+    let expected = wal::replay_through(&dir, sequence - 1, sequence).unwrap();
+    let segment = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("wal"))
+        .max()
+        .unwrap();
+    let mut bytes = std::fs::read(&segment).unwrap();
+    *bytes.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&segment, bytes).unwrap();
+
+    let recovering = Node::start(2, dir, &addresses, true).await;
+    assert_eq!(recovering.driver.last_index(), sequence - 1);
+    assert_eq!(recovering.driver.commit_index(), sequence - 1);
+    // A second restart before refetch must keep the original recovery target.
+    let dir = recovering.stop().await;
+    assert_eq!(wal::read_hard_state(&dir).unwrap().commit, sequence);
+    let mut recovering = Node::start(2, dir, &addresses, true).await;
+    recovering.open_follower_engine();
+    assert_eq!(recovering.driver.commit_index(), sequence - 1);
+    cluster.nodes.push(recovering);
+
+    // No new venue command is needed to make the leader resend the suffix.
+    cluster
+        .drive_until("the torn committed entry is restored", |cluster| {
+            cluster.ready_leader().is_some_and(|leader| {
+                let commit = cluster.node(leader).driver.commit_index();
+                commit > sequence
+                    && cluster
+                        .nodes
+                        .iter()
+                        .all(|node| node.engine().applied_through() >= commit)
+            })
+        })
+        .await;
+    assert!(cluster.node(2).driver.term() > old_term);
+    assert_eq!(
+        wal::replay_through(&cluster.node(2).dir, sequence - 1, sequence).unwrap(),
+        expected
+    );
+    assert_converged(cluster.node(1).engine(), cluster.node(2).engine());
+}
+
+#[tokio::test]
+async fn a_replica_with_a_missing_committed_suffix_cannot_elect_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    wal::write_hard_state(
+        dir.path(),
+        wal::HardState {
+            term: 1,
+            vote: 1,
+            commit: 1,
+        },
+    )
+    .unwrap();
+    let address = [(1, free_addresses(1)[0])];
+    let mut node = Node::start(1, dir.path().to_path_buf(), &address, true).await;
+    let term = node.driver.term();
+
+    node.pump().await;
+    // Drive past the randomized election timeout as well as bootstrapping.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    node.pump().await;
+    assert!(!node.driver.is_leader());
+    assert_eq!(node.driver.term(), term);
+    assert_eq!(node.driver.commit_index(), 0);
+    assert_eq!(node.driver.last_index(), 0);
+    node.stop().await;
+    assert_eq!(wal::read_hard_state(dir.path()).unwrap().commit, 1);
+}
+
+#[tokio::test]
 async fn a_lagging_replica_is_caught_up_by_a_snapshot() {
     let root = tempfile::tempdir().unwrap();
     let addresses: Vec<(u64, SocketAddr)> =

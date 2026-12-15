@@ -1,22 +1,5 @@
 # TODO
 
-## Tolerate a torn WAL tail that fails its CRC
-
-`repair_tail_and_max_seq` repairs a tail that ends mid-entry, but a crash can
-also leave a complete-length final entry whose payload never reached the disk,
-which reads back as zeros or stale bytes. That fails the CRC and is reported
-as mid-file corruption, so the node refuses to start. This is most likely at
-`page-cache` sync after power loss.
-
-- Treat a CRC or kind failure in the last segment as a torn tail when every
-  byte from that entry to end of file is zero, or when no valid entry
-  follows. Keep failing closed for a bad entry followed by valid ones.
-- Decide what a replicated node does when the dropped tail is at or below its
-  recorded `HardState.commit`: refetch from the leader rather than start with
-  a commit index beyond its log.
-- Extend `crates/engine/tests/crash_consistency.rs` with zero-filled and
-  garbage-filled tails at every sync level.
-
 ## Authenticate the replication plane
 
 Peers now must present a configured node ID and keep to it, but the handshake

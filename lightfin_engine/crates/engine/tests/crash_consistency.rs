@@ -5,7 +5,8 @@
 
 mod common;
 
-use std::path::Path;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::*;
@@ -75,6 +76,15 @@ async fn write_entries(dir: &Path, entries: &[Vec<u8>]) {
     for entry in entries {
         wal.append_durable(entry.clone()).await.unwrap();
     }
+}
+
+fn last_segment(dir: &Path) -> PathBuf {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("wal"))
+        .max()
+        .expect("a wal segment exists")
 }
 
 #[tokio::test]
@@ -218,13 +228,7 @@ async fn a_torn_final_write_is_dropped_rather_than_half_applied() {
     // mid-way through the segment file.
     let full_dir = tempfile::tempdir().unwrap();
     write_entries(full_dir.path(), &records).await;
-    let segment = std::fs::read_dir(full_dir.path())
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("wal"))
-        .max()
-        .expect("a wal segment exists");
+    let segment = last_segment(full_dir.path());
     let bytes = std::fs::metadata(&segment).unwrap().len();
     let last = records.last().unwrap().len() as u64;
     std::fs::OpenOptions::new()
@@ -256,6 +260,57 @@ async fn a_torn_final_write_is_dropped_rather_than_half_applied() {
         .await
         .unwrap();
     assert_eq!(engine.open_order(order(1, 1)).unwrap().quantity, qty(1));
+}
+
+#[tokio::test]
+async fn a_full_length_torn_tail_is_repaired_at_every_sync_level() {
+    let source = tempfile::tempdir().unwrap();
+    let records = record_lifecycle(source.path()).await;
+    let terminal = observe(&open(source.path()));
+    let prefix = tempfile::tempdir().unwrap();
+    write_entries(prefix.path(), &records[..records.len() - 1]).await;
+    let intact = observe(&open(prefix.path()));
+
+    for sync in [
+        wal::SyncLevel::PageCache,
+        wal::SyncLevel::Barrier,
+        wal::SyncLevel::Data,
+        wal::SyncLevel::All,
+    ] {
+        for byte in [0, 0xa5] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = config(dir.path());
+            config.wal.sync = sync;
+            let mut engine = Engine::open(config.clone()).unwrap();
+            for command in lifecycle() {
+                engine.submit_committed(command).await.unwrap();
+            }
+            drop(engine);
+
+            let segment = last_segment(dir.path());
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&segment)
+                .unwrap();
+            let payload_len = records.last().unwrap().len();
+            file.seek(SeekFrom::End(-(payload_len as i64))).unwrap();
+            file.write_all(&vec![byte; payload_len]).unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+
+            let mut engine = Engine::open(config.clone()).unwrap();
+            assert_eq!(observe(&engine), intact, "{sync:?}, fill byte {byte:#04x}");
+            assert_eq!(engine.applied_through(), records.len() as u64 - 1);
+            assert_eq!(engine.state().lookup(cmd(2, 1)), engine::Lookup::Fresh);
+
+            let taker = lifecycle().pop().unwrap();
+            engine.submit_committed(taker).await.unwrap();
+            assert_eq!(engine.applied_through(), records.len() as u64);
+            assert_eq!(observe(&engine), terminal);
+            drop(engine);
+            assert_eq!(observe(&Engine::open(config).unwrap()), terminal);
+        }
+    }
 }
 
 #[tokio::test]

@@ -76,6 +76,9 @@ pub enum ConsensusError {
 
     #[error("could not access Raft bootstrap membership: {0}")]
     BootstrapIo(#[from] std::io::Error),
+
+    #[error("Raft term space is exhausted")]
+    TermExhausted,
 }
 
 /// Longest a commit-only hard-state change waits before it is persisted.
@@ -108,8 +111,8 @@ struct Core {
     snapshot_payload: Vec<u8>,
     /// The latest hard state raft handed over.
     hard_state: wal::HardState,
-    /// What `hard-state.bin` holds: equal to `hard_state` in term and vote,
-    /// possibly behind it in commit.
+    /// What `hard-state.bin` holds. Its commit hint may lag the durable log
+    /// or be ahead of the local log while a missing suffix is recovered.
     durable_hard_state: wal::HardState,
     durable_at: Instant,
     snapshot_membership: ConfState,
@@ -124,6 +127,13 @@ impl Core {
 
     fn last_index(&self) -> u64 {
         self.log.last_index()
+    }
+
+    fn hard_state_to_persist(&self) -> wal::HardState {
+        wal::HardState {
+            commit: self.hard_state.commit.max(self.durable_hard_state.commit),
+            ..self.hard_state
+        }
     }
 }
 
@@ -146,7 +156,7 @@ impl WalStorage {
                 ),
                 None => (0, 0, Vec::new(), bootstrap_membership(&dir, voters)?),
             };
-        let durable_hard_state = wal::read_hard_state(&dir)?;
+        let mut durable_hard_state = wal::read_hard_state(&dir)?;
         // Snapshot publication can precede publication of the hard state
         // from the same Ready when a replica crashes during installation.
         let mut hard_state = durable_hard_state;
@@ -182,6 +192,26 @@ impl WalStorage {
                 membership_index = entry.index;
             }
             log.push(entry.term, entry.kind, &entry.payload);
+        }
+        if hard_state.commit > log.last_index() {
+            tracing::warn!(
+                commit = hard_state.commit,
+                last_index = log.last_index(),
+                "recovering missing committed WAL entries from the Raft leader"
+            );
+            // A leader from the previous term may still count appends this
+            // replica acknowledged before losing its tail. A new election
+            // resets that leader-side progress before replication resumes.
+            hard_state.term = hard_state
+                .term
+                .checked_add(1)
+                .ok_or(ConsensusError::TermExhausted)?;
+            hard_state.vote = 0;
+            durable_hard_state.term = hard_state.term;
+            durable_hard_state.vote = 0;
+            wal::write_hard_state(&dir, durable_hard_state)?;
+            wal.set_term(hard_state.term);
+            hard_state.commit = log.last_index();
         }
         Ok(Self {
             wal: Arc::new(wal),
@@ -222,10 +252,19 @@ impl WalStorage {
         self.wal.clone()
     }
 
-    /// The durable consensus state recovered at open (term, vote, and the
-    /// commit hint that bounds startup replay).
+    /// The recovered term, vote, and locally available commit index.
     pub fn recovered_hard_state(&self) -> wal::HardState {
         self.read().hard_state
+    }
+
+    /// Commit index the replica must regain before participating in elections.
+    pub(crate) fn recovery_commit(&self) -> u64 {
+        let core = self.read();
+        if core.durable_hard_state.commit > core.hard_state.commit {
+            core.durable_hard_state.commit
+        } else {
+            0
+        }
     }
 
     /// The log's last index, without going through the raft [`Storage`]
@@ -420,14 +459,16 @@ impl WalStorage {
             vote: state.vote,
             commit: state.commit,
         };
-        let persist = {
+        let (next, persist) = {
             let mut core = self.write();
             core.hard_state = next;
+            let next = core.hard_state_to_persist();
             let durable = core.durable_hard_state;
-            next.term != durable.term
+            let persist = next.term != durable.term
                 || next.vote != durable.vote
                 || (next.commit != durable.commit
-                    && core.durable_at.elapsed() >= COMMIT_HINT_INTERVAL)
+                    && core.durable_at.elapsed() >= COMMIT_HINT_INTERVAL);
+            (next, persist)
         };
         if persist {
             wal::write_hard_state(&self.dir, next)?;
@@ -444,7 +485,7 @@ impl WalStorage {
     pub fn flush_hard_state(&self) -> Result<(), ConsensusError> {
         let (latest, durable) = {
             let core = self.read();
-            (core.hard_state, core.durable_hard_state)
+            (core.hard_state_to_persist(), core.durable_hard_state)
         };
         if latest != durable {
             wal::write_hard_state(&self.dir, latest)?;

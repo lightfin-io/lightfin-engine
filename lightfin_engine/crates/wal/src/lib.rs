@@ -699,6 +699,72 @@ mod tests {
         assert_eq!(std::fs::metadata(path).unwrap().len(), valid_len);
     }
 
+    #[tokio::test]
+    async fn reopen_checks_for_valid_entries_after_damage() {
+        use crate::segment::{ENTRY_HEADER_BYTES, SEGMENT_MAGIC, segment_path};
+
+        let length_with_next_entry = 64 + ENTRY_HEADER_BYTES as u32 + 5;
+        for (segment_max_bytes, damaged_length) in [
+            (128, None),
+            (4096, None),
+            (4096, Some(length_with_next_entry)),
+            (4096, Some(4096)),
+        ] {
+            let dir = tempdir().unwrap();
+            let wal = Wal::open(WalConfig {
+                segment_max_bytes,
+                ..config(dir.path())
+            })
+            .unwrap();
+            wal.append_durable(b"one".to_vec()).await.unwrap();
+            wal.append_durable(vec![0x42; 64]).await.unwrap();
+            wal.append_durable(b"three".to_vec()).await.unwrap();
+            wal.close().unwrap();
+
+            let path = segment_path(dir.path(), 1);
+            let mut bytes = std::fs::read(&path).unwrap();
+            let second = SEGMENT_MAGIC.len() + ENTRY_HEADER_BYTES as usize + 3;
+            if let Some(len) = damaged_length {
+                bytes[second..second + 4].copy_from_slice(&len.to_le_bytes());
+            } else {
+                bytes[second + ENTRY_HEADER_BYTES as usize] ^= 0xff;
+            }
+            std::fs::write(&path, &bytes).unwrap();
+
+            assert!(matches!(
+                Wal::open(config(dir.path())),
+                Err(WalError::Corrupt { .. })
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn reopen_repairs_a_final_entry_with_an_unknown_kind() {
+        use crate::segment::{ENTRY_HEADER_BYTES, SEGMENT_MAGIC, entry_crc, segment_path};
+
+        let dir = tempdir().unwrap();
+        let wal = Wal::open(config(dir.path())).unwrap();
+        wal.append_durable(b"one".to_vec()).await.unwrap();
+        wal.append_durable(b"two".to_vec()).await.unwrap();
+        wal.close().unwrap();
+
+        let path = segment_path(dir.path(), 1);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let second = SEGMENT_MAGIC.len() + ENTRY_HEADER_BYTES as usize + 3;
+        // An unknown kind with a valid CRC still cannot be replayed.
+        let kind = 0xff;
+        let crc = entry_crc(&2u64.to_le_bytes(), &0u64.to_le_bytes(), kind, b"two");
+        bytes[second + 20] = kind;
+        bytes[second + 21..second + 25].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let wal = Wal::open(config(dir.path())).unwrap();
+        assert_eq!(wal.durable_sequence(), 1);
+        wal.close().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes[..second]);
+    }
+
     #[test]
     fn a_segment_with_a_foreign_magic_fails_closed() {
         let dir = tempdir().unwrap();

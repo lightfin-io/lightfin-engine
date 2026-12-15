@@ -99,13 +99,17 @@ What survives depends on the failure, not on luck:
 - **Any number of process crashes: safe.** The page cache is kernel-owned,
   so a crashed node recovers everything it acknowledged.
 - **Power loss / kernel panic on a minority, with the leader healthy:
-  safe.** The recovering node's forgotten tail is re-replicated from the
-  leader's log.
+  safe.** WAL startup repairs a torn final segment if no intact entry
+  follows the damage. If this leaves the replica short of its saved commit
+  index, it durably advances its term to clear any stale replication
+  progress on the previous leader, then waits for a new leader to restore
+  the missing entries or install a covering snapshot. It skips voting and
+  campaigning until its commit index reaches the saved value.
 - **Power loss on a node combined with leader failure: can lose committed
-  records.** Raft's safety proof assumes acked entries persist; a node that
-  forgets its acknowledged tail may then vote for a candidate whose log
-  lacks entries the old quorum committed. This is the scenario `data` buys
-  immunity from, per node.
+  records.** A replica can lose entries past its last saved commit hint.
+  Raft assumes acknowledged entries persist, and a quorum can form without
+  a copy of those entries after data loss. A replica that detects a missing
+  committed suffix needs a healthy quorum to elect a leader and recover.
 
 So the honest positioning: sync levels below `data` change RPO = 0 from
 "any power event" to "any minority of simultaneous power events while a
