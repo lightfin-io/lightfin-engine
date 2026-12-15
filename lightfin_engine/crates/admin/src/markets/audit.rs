@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,13 +78,8 @@ impl Audit {
         // Keep the worker lock separate from SQLite's own database locks.
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".writer.lock");
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
-        lock.try_lock().context("locking market audit writer")?;
+        let lock =
+            crate::exclusive_lock(Path::new(&lock_path)).context("locking market audit writer")?;
         let database = connect(&path)?;
         validate_identity(&database, gateway)?;
         let (receipts, last_commit) = load_receipts(&database)?;

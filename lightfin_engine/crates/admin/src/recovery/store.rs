@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{ApprovalStage, Config, Kind, Plan, commands, reconcile::Reconciliation, valid_key};
 use crate::database::Database;
 use crate::operator::{Approvals, Decision};
-use crate::unix_ms;
+use crate::{exclusive_lock, unix_ms};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,10 +91,10 @@ pub(super) struct Store {
 
 impl Store {
     pub(super) fn open(database: &Database, jobs_dir: &Path) -> Result<Self> {
-        let database_lock = lock(&database.directory().join("recovery.lock"))
+        let database_lock = exclusive_lock(&database.directory().join("recovery.lock"))
             .context("locking recovery job database")?;
         let workspace_lock =
-            lock(&jobs_dir.join(".lock")).context("locking recovery jobs directory")?;
+            exclusive_lock(&jobs_dir.join(".lock")).context("locking recovery jobs directory")?;
         let mut database = database.connection()?;
         let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut jobs = load_jobs(&transaction)?;
@@ -379,17 +379,6 @@ impl Store {
         self.jobs.insert(job.id.clone(), record);
         Ok(job)
     }
-}
-
-fn lock(path: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    file.try_lock()?;
-    Ok(file)
 }
 
 fn load_jobs(database: &Connection) -> Result<BTreeMap<String, StoredJob>> {

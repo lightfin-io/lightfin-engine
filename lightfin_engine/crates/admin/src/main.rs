@@ -205,6 +205,34 @@ fn unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// How long a writer lock may stay held after its previous owner released it.
+const LOCK_RELEASE_GRACE: Duration = Duration::from_millis(500);
+
+/// Takes an exclusive advisory lock on `path`, creating the file if needed.
+///
+/// A child process forked by another thread shares every open file until it
+/// executes, so a lock this process just released can briefly look held.
+/// Retrying for a short grace period absorbs that window, while a second
+/// process that really owns the lock is still refused.
+fn exclusive_lock(path: &Path) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    let deadline = std::time::Instant::now() + LOCK_RELEASE_GRACE;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
