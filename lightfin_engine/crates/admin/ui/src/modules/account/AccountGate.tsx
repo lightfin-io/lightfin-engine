@@ -282,6 +282,7 @@ function SignIn({
                 spellCheck={false}
                 autoCapitalize="none"
                 autoComplete="off"
+                placeholder="alice@example.com"
               />
             </label>
             <label className="grid gap-1 text-sm text-muted">
