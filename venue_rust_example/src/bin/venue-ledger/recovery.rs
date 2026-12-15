@@ -1,33 +1,32 @@
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, bail, ensure};
 use lightfin_venue_sdk::{
-    Error, PrivateFeed,
-    wire::{PrivateEventFrame, decode_private_event, frames},
+    Error, PrivateFeed, RecoveryClient,
+    wire::{PrivateEventFrame, RecoveryCursor, RecoveryErrorCode},
 };
 
 use super::projection::Ledger;
 
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const FOLLOW_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_PAGE_BYTES: usize = 4 << 20;
+const PAGE_RECORDS: u16 = 16;
+const CATCH_UP_RETRY: Duration = Duration::from_millis(50);
 
 pub struct Recovery<'a> {
     ledger: &'a Ledger,
-    socket: &'a Path,
+    client: RecoveryClient,
     cursor: u64,
     partial: Vec<PrivateEventFrame>,
     anchored: bool,
 }
 
 impl<'a> Recovery<'a> {
-    pub fn new(ledger: &'a Ledger, socket: &'a Path) -> Result<Self> {
+    pub fn new(ledger: &'a Ledger, client: RecoveryClient) -> Result<Self> {
         Ok(Self {
             ledger,
-            socket,
+            client,
             cursor: ledger.cursor()?,
             partial: Vec::new(),
             anchored: false,
@@ -37,41 +36,49 @@ impl<'a> Recovery<'a> {
     pub fn catch_up(&mut self, anchor: u64) -> Result<()> {
         self.partial.clear();
         let mut target = None;
+        let deadline = Instant::now() + FOLLOW_TIMEOUT;
         loop {
-            let data = replay_page(self.socket, self.cursor)?;
-            ensure!(
-                data.head >= anchor
-                    && self.cursor <= data.through
-                    && data.through <= data.head
-                    && (self.cursor < data.through || data.through == data.head),
-                "invalid replay range after {} through {} at head {}",
-                self.cursor,
-                data.through,
-                data.head
-            );
-            let target = *target.get_or_insert(data.head);
-            for bytes in frames(&data.events) {
-                let frame = decode_private_event(bytes?)?;
-                ensure!(
-                    frame.stream_epoch == 0 && frame.packet_sequence == 0,
-                    "expected replay coordinates"
-                );
-                ensure!(
-                    self.cursor < frame.wal_sequence && frame.wal_sequence <= data.through,
-                    "event outside replay page"
-                );
+            let after = RecoveryCursor::after_record(self.cursor);
+            let page = match self.client.replay_private(after, PAGE_RECORDS) {
+                Ok(page) => page,
+                Err(Error::RecoveryRefused {
+                    code: RecoveryErrorCode::CursorExpired,
+                    watermark,
+                }) => {
+                    bail!(
+                        "replay starts at WAL {watermark}. Restore a reconciled ledger checkpoint or archive."
+                    );
+                }
+                Err(Error::RecoveryRefused {
+                    code: RecoveryErrorCode::CursorAhead | RecoveryErrorCode::Unavailable,
+                    ..
+                }) if Instant::now() < deadline => {
+                    thread::sleep(CATCH_UP_RETRY);
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let target = *target.get_or_insert(page.committed_through.max(anchor));
+            for frame in page.events {
                 self.apply(frame)?;
             }
             ensure!(
                 self.partial.is_empty(),
                 "replay page ended inside a private WAL record"
             );
-            if self.cursor < data.through {
-                self.ledger.apply(data.through, &[])?;
-                self.cursor = data.through;
+            if self.cursor < page.through {
+                self.ledger.apply(page.through, &[])?;
+                self.cursor = page.through;
             }
             if self.cursor >= target {
                 return Ok(());
+            }
+            if page.through == page.committed_through {
+                ensure!(
+                    Instant::now() < deadline,
+                    "recovery node has not reached WAL {target}"
+                );
+                thread::sleep(CATCH_UP_RETRY);
             }
         }
     }
@@ -124,41 +131,4 @@ impl<'a> Recovery<'a> {
         }
         Ok(())
     }
-}
-
-struct Page {
-    through: u64,
-    head: u64,
-    events: Vec<u8>,
-}
-
-fn replay_page(socket: &Path, after: u64) -> Result<Page> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    writeln!(stream, "replay {after}")?;
-    let mut input = BufReader::new(stream);
-    let mut header = String::new();
-    (&mut input).take(128).read_line(&mut header)?;
-    ensure!(header.ends_with('\n'), "truncated replay header");
-    ensure!(
-        header != "expired\n",
-        "replay cursor expired. Restore a reconciled ledger checkpoint or archive."
-    );
-    let mut fields = header.split_whitespace();
-    ensure!(fields.next() == Some("replay"), "invalid replay response");
-    let through = fields.next().context("missing through cursor")?.parse()?;
-    let head = fields.next().context("missing replay head")?.parse()?;
-    let length: usize = fields.next().context("missing replay length")?.parse()?;
-    ensure!(
-        length <= MAX_PAGE_BYTES && fields.next().is_none(),
-        "invalid replay page length"
-    );
-    let mut events = vec![0; length];
-    input.read_exact(&mut events)?;
-    Ok(Page {
-        through,
-        head,
-        events,
-    })
 }

@@ -46,9 +46,9 @@ pub mod error;
 mod ids;
 pub mod matching;
 pub mod record;
+mod snapshots;
 pub mod state;
 
-use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,6 +69,7 @@ pub use ids::{
 pub use matching::OrderSide as Side;
 use record::{AmendedRecord, CancelledRecord, PlacedRecord, RecordedFill};
 pub use record::{Disposition, MarketChange, MarketStatus, OrderType, Record, TimeInForce};
+pub use snapshots::{CommittedSnapshots, SnapshotReadError, SnapshotView};
 use state::Books;
 pub use state::{EngineState, Lookup, OpenOrder, Outcome};
 
@@ -213,6 +214,11 @@ impl CommittedLog {
 
     pub fn commit_sequence(&self) -> u64 {
         self.watermark.sequence()
+    }
+
+    /// True when the local journal or consensus driver has failed.
+    pub fn failed(&self) -> bool {
+        self.watermark.failed()
     }
 }
 
@@ -703,19 +709,8 @@ impl Engine {
 
     /// Returns an account's committed open orders in priority order.
     pub fn account_snapshot(&self, account: AccountId) -> Result<AccountSnapshot, ReadError> {
-        let wal_sequence = self.committed_read_sequence()?;
-        let mut open_orders: Vec<OpenOrder> = self
-            .state
-            .open_orders()
-            .filter(|order| order.account == account)
-            .copied()
-            .collect();
-        open_orders.sort_unstable_by_key(|order| (order.priority_sequence, order.order_id));
-        Ok(AccountSnapshot {
-            wal_sequence,
-            account,
-            open_orders,
-        })
+        self.committed_read_sequence()?;
+        Ok(self.snapshot_view().account(account))
     }
 
     /// Enumerates committed open orders and gateway sequence streams.
@@ -736,59 +731,26 @@ impl Engine {
 
     /// Returns market definitions and statuses at one committed WAL position.
     pub fn market_catalog(&self) -> Result<(u64, Vec<(Market, MarketStatus)>), ReadError> {
-        let sequence = self.committed_read_sequence()?;
-        let mut markets: Vec<_> = self
-            .books
-            .markets()
-            .map(|market| (market.definition.clone(), market.status))
-            .collect();
-        markets.sort_unstable_by_key(|(definition, _)| definition.id);
-        Ok((sequence, markets))
+        self.committed_read_sequence()?;
+        Ok(self.snapshot_view().catalog())
     }
 
-    /// Builds a deterministic public order-book snapshot without exposing
-    /// account ownership or collateral. This is a cold bootstrap/gap-repair
-    /// path and deliberately allocates.
+    /// Builds a deterministic public order-book snapshot without exposing account ownership.
     pub fn market_snapshot(&self, market_id: MarketId) -> Result<MarketSnapshot, ReadError> {
-        let wal_sequence = self.committed_read_sequence()?;
-        let status = self
-            .books
-            .market(market_id)
-            .ok_or(ReadError::UnknownMarket(market_id))?
-            .status;
-        let mut bids: Vec<&OpenOrder> = Vec::new();
-        let mut asks: Vec<&OpenOrder> = Vec::new();
-        for order in self
-            .state
-            .open_orders()
-            .filter(|order| order.market_id == market_id)
-        {
-            match order.side {
-                OrderSide::Buy => bids.push(order),
-                OrderSide::Sell => asks.push(order),
-            }
-        }
-        bids.sort_unstable_by_key(|order| {
-            (
-                Reverse(order.price),
-                order.priority_sequence,
-                order.order_id,
-            )
-        });
-        asks.sort_unstable_by_key(|order| (order.price, order.priority_sequence, order.order_id));
+        self.committed_read_sequence()?;
+        self.snapshot_view().market(market_id)
+    }
 
-        let public_order = |order: &OpenOrder| MarketSnapshotOrder {
-            order_id: order.order_id,
-            price: order.price,
-            quantity: order.quantity,
-        };
-        Ok(MarketSnapshot {
-            wal_sequence,
-            market_id,
-            status,
-            bids: bids.into_iter().map(public_order).collect(),
-            asks: asks.into_iter().map(public_order).collect(),
-        })
+    fn snapshot_view(&self) -> SnapshotView<'_> {
+        SnapshotView {
+            state: &self.state,
+            books: &self.books,
+        }
+    }
+
+    /// Builds an independent, read-only snapshot reader backed by this engine's committed WAL.
+    pub fn committed_snapshots(&self) -> CommittedSnapshots {
+        CommittedSnapshots::new(self.committed_log(), self.venue.clone(), self.fingerprint)
     }
 
     /// The applied sequence, but only when every applied transition is

@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use crate::error::Rejection;
 use crate::record::{AmendedRecord, Disposition, MarketChange, MarketStatus, PlacedRecord, Record};
 
-const MARKET_SYMBOL_BYTES: usize = 24;
 // Limit the book allocation a single live listing can request on every voter.
 const MAX_LISTED_ORDERS: u32 = 1_000_000;
 const MAX_LISTED_LEVELS: u32 = 100_000;
@@ -86,11 +85,7 @@ impl Books {
         match change {
             MarketChange::List(definition) => {
                 let id = definition.id;
-                let valid_name = |name: &str, max: usize| {
-                    !name.trim().is_empty() && name.len() <= max && !name.contains('\0')
-                };
                 if definition.validate().is_err()
-                    || !valid_name(&definition.symbol, MARKET_SYMBOL_BYTES)
                     || definition.max_orders > MAX_LISTED_ORDERS
                     || definition.max_price_levels > MAX_LISTED_LEVELS
                 {

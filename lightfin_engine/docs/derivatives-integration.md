@@ -293,9 +293,8 @@ has a `100 USD` face value and settles in BTC. Both have a one-contract lot.
 The venue's example rules define the 08:00 UTC funding cutoff as the commit
 watermark sampled by its funding scheduler when the period comes due.
 
-1. **Record the boundary.** Sample `committed_through` from a
-   `replay_private_batch` response served from the current leader's committed
-   WAL in a Raft deployment. Persist one boundary per market and funding
+1. **Record the boundary.** Sample `committedThrough` from a
+   `PrivateReplay` response served by the current leader in a Raft deployment. Persist one boundary per market and funding
    period with the scheduled time, observation time, and contract version.
    A retry or leader change reuses the saved boundary. If
    the scheduled observation is lost before it can be recorded, use the
@@ -528,25 +527,24 @@ decisions aware of the resulting obligations. [Recovery and reconciliation](#rec
 ### Resume from a retained cursor
 
 1. On restart, packet gap, stream epoch change, or idle timeout, discard
-   any partial record and buffer the live feed. Call `replay_private_batch`
-   over a venue-served reliable channel with
-   `RecoveryCursor::after_record(last_applied)`. Use the same committed log
-   history and, in a Raft cluster, serve replay from the current leader.
+   any partial record and buffer the live feed. Send a `PrivateReplay`
+   operation to a recovery endpoint in the same WAL history. Use the last
+   applied WAL sequence and event index `4294967295`. Any voter can serve
+   its local committed prefix.
    An idle-time replay check can recover a lost tail datagram.
 2. Verify that every record with events contains indexes `0` through
    `event_count - 1`. In one transaction per complete record, apply the
    executions and outcome in order, record their identities, and advance the
    durable cursor. After processing the batch, advance through its trailing
-   records with zero private events. Page from
-   `RecoveryCursor::after_record(batch.through)` even if the whole page is
-   empty. `committed_through` is the sampled commit watermark. Use
-   `batch.through` to determine how much of that prefix you have scanned.
+   records with zero private events. Page from `(through, 4294967295)`
+   even if the whole page is empty. `committedThrough` is the sampled
+   commit watermark and `through` is the last scanned sequence.
 3. Replay through the entire first buffered live record used for handoff.
    Skip covered events and check packet continuity as you resume applying
    complete live records. WAL sequences can skip on the private feed because
    some committed records have zero private events. If the replay source
    returns `CursorAhead`, verify the history and wait for a source committed
-   through your saved cursor. [Committed replay protocol](protocol.md#private-account-state-plane) · [Venue ledger recovery example](../../venue_rust_example/README.md#recover-the-venue-ledger)
+   through your saved cursor. [Committed replay protocol](protocol.md#tcp-recovery) · [Venue ledger recovery example](../../venue_rust_example/README.md#recover-the-venue-ledger)
 
 Scope the catalog, command journal, execution IDs, and cursors to their WAL
 history. Keep the same source identity across leader changes and restores
@@ -569,9 +567,9 @@ checkpoints that pair the completed WAL cursor with positions, balances,
 working and pending reservations, and the corresponding venue journal
 position.
 
-On `CursorUnavailable`, fence affected order authorization and clearing
+On `CursorExpired`, fence affected order authorization and clearing
 while you rebuild. Use the archive to apply every missing private record
-after the saved cursor through at least `first_available - 1`. Alternatively,
+after the saved cursor through at least `watermark - 1`. Alternatively,
 restore a reconciled venue checkpoint whose cursor reaches that boundary
 and recover subsequent venue journal entries. Resume reliable replay from
 the last completed record. If replay has compacted further, repeat the
@@ -579,15 +577,15 @@ bridge. Keep the fence in place if any part of the range or journal remains
 unaccounted for.
 
 For example, the venue restarts with a durable cursor at WAL `508`.
-Replay returns `CursorUnavailable` with `first_available = 512`. The
+Replay returns `CursorExpired` with `watermark = 512`. The
 archive proves that `509` had zero private events and contains both
 complete perpetual close records at `510` and `511`, including each
 execution and its placement outcome. Apply this range to recover the
 three-contract funding positions at `511`. Resume with
-`RecoveryCursor::after_record(511)`. The partial IOC close at `512`
+`(511, 4294967295)`. The partial IOC close at `512`
 then reduces the live linear position to one contract.
 
-Compare the recovered working orders to `Engine::account_snapshot(account)`
+Compare the recovered working orders to the account snapshot
 at the snapshot's own WAL sequence. Match order IDs, prices, and remaining
 quantities there using a projection at the same sequence. Account snapshots
 cover open orders. Recover fills, positions, premiums, and cash or coin

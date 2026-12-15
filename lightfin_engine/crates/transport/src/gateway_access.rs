@@ -4,12 +4,12 @@ use std::net::IpAddr;
 use engine::{GatewayConfig, GatewayPermission, VenueId};
 use lightfin_protocol::{Frame, Request};
 
-pub(crate) struct GatewayAccess {
+pub struct GatewayAccess {
     streams: HashMap<VenueId, GatewayConfig>,
 }
 
 impl GatewayAccess {
-    pub(crate) fn new(gateways: &[GatewayConfig]) -> Self {
+    pub fn new(gateways: &[GatewayConfig]) -> Self {
         let mut streams = HashMap::with_capacity(gateways.len());
         for mut gateway in gateways.iter().cloned() {
             for ip in &mut gateway.source_ips {
@@ -20,8 +20,7 @@ impl GatewayAccess {
         Self { streams }
     }
 
-    pub(crate) fn allows(&self, frame: &Frame<Request>, source: IpAddr) -> bool {
-        let source = source.to_canonical();
+    pub(crate) fn allows_command(&self, frame: &Frame<Request>, source: IpAddr) -> bool {
         let permission = match frame.message {
             Request::Place(_) | Request::Cancel(_) | Request::Amend(_) => {
                 GatewayPermission::Trading
@@ -31,10 +30,13 @@ impl GatewayAccess {
             }
             Request::Health => return true,
         };
-        self.streams
-            .get(&VenueId(frame.venue_id))
-            .is_some_and(|gateway| {
-                gateway.source_ips.contains(&source) && gateway.permissions.contains(&permission)
-            })
+        self.allows(VenueId(frame.venue_id), source, permission)
+    }
+
+    pub fn allows(&self, venue_id: VenueId, source: IpAddr, permission: GatewayPermission) -> bool {
+        let source = source.to_canonical();
+        self.streams.get(&venue_id).is_some_and(|gateway| {
+            gateway.source_ips.contains(&source) && gateway.permissions.contains(&permission)
+        })
     }
 }

@@ -7,11 +7,11 @@ WebSocket, and FIX are the venue's responsibility.
 ## Venue contract
 
 - The venue assigns every gateway session a stable non-zero `venue_id` and
-  configures its source IPs and command permissions on every engine node.
+  configures its source IPs and permissions on every engine node.
 - A venue persists its next command sequence and never reuses a
   `(venue_id, sequence)` for different command bytes.
 - Sequences start at one and increase by exactly one.
-- A message never spans datagrams. Fragmentation is forbidden; packing
+- A UDP message fits in one datagram. Packing
   several complete messages into one datagram is allowed (see
   [Packing](#packing)).
 - A venue may pipeline commands. Lightfin does not buffer or reorder a gap:
@@ -25,43 +25,46 @@ WebSocket, and FIX are the venue's responsibility.
 
 ## Gateway permissions
 
-Configure a `[[gateway]]` entry for each sequencer in the venue TOML.
+Configure a `[[gateway]]` entry for each gateway in the venue TOML.
 
 ```toml
 [[gateway]]
 venue_id = 7
 source_ips = ["192.0.2.17"]
-permissions = ["trading"]
+permissions = ["trading", "public_recovery"]
 ```
 
 The numeric gateway `venue_id` identifies a command sequence stream.
 The top-level string `venue_id` identifies the venue's durable history.
-Each sequenced frame needs a configured ID, a matching UDP source IP, and
-the permission for that request. Source ports can change between retries.
+Each sequenced UDP command and unsequenced TCP recovery request needs a
+configured ID, a matching source IP, and the permission for that request.
+Source ports can change between retries.
 
 | Permission | Requests |
 | --- | --- |
 | `trading` | Place, cancel, and amend |
 | `market_administration` | List markets and change market status |
+| `public_recovery` | Market snapshots, catalog, and public replay |
+| `private_recovery` | Account snapshots and private replay for the whole venue |
 
 Use separate source IPs and stream IDs for gateways with different privileges.
 Processes sharing an IP share the grants for that address. Use a private
-command network that enforces source IP ownership. Lightfin checks the UDP
-source IP and the configured grants. Venue gateways enforce user entitlements.
+network that enforces source IP ownership. Lightfin checks the peer IP
+and the configured grants. Venue gateways enforce user entitlements.
 Health probes are available from any source that can reach the command socket.
 
-A denied request receives `ProtocolError { Unauthorized }` (7) from either
-a leader or a follower. It leaves the sequence and WAL untouched and does
-not return any previous receipt for that sequence. An empty gateway list
-allows health probes only. Configure identical grants on all voters so they
+A denied UDP command receives `ProtocolError { Unauthorized }` (7) from any
+node, with no change to the sequence or WAL. TCP recovery returns
+`RecoveryError { Unauthorized }`. An empty gateway list allows health probes
+only. Configure identical grants on all voters so they
 enforce the same policy across failover. Grant changes take effect at process
 startup and can use the existing WAL and sequence streams.
 
 ## Framing
 
-The [Lightfin SBE schema](../schema/lightfin.xml) defines every command, acknowledgement, public market event and private account effect. It uses FIX Simple Binary Encoding with Lightfin application templates. A venue may generate its own bindings or use the [Rust venue SDK](../../sdk/rust/README.md).
+The [Lightfin SBE schema](../schema/lightfin.xml) defines commands, acknowledgements, feed events, and recovery messages. It uses FIX Simple Binary Encoding with Lightfin application templates. A venue may generate its own bindings or use the [Rust venue SDK](../../sdk/rust/README.md).
 
-All integers are little-endian. Each UDP frame contains these fields.
+All integers are little-endian. UDP and TCP use the same frame layout.
 
 | Offset | Bytes | Field |
 | ---: | ---: | --- |
@@ -72,7 +75,7 @@ All integers are little-endian. Each UDP frame contains these fields.
 | 10 | 2 | SBE schema version (3) |
 | 12 | block length | Generated message body |
 
-The four-byte length prefix is Lightfin UDP framing. Pass offset 4 to an SBE message-header accessor and offset 12 to a body accessor. All templates in this revision have fixed blocks. Validate the frame boundary, schema, version, template, exact block length, required enum values and reserved fields before acting on a frame. A place order uses 64 bytes including framing. Price and quantity are unsigned integers scaled by 1e8.
+The four-byte length prefix is Lightfin framing. Pass offset 4 to an SBE message-header accessor and offset 12 to a body accessor. All templates in this revision have fixed blocks. Validate the frame boundary, schema, version, template, exact block length, required enum values and reserved fields before acting on a frame. A place order uses 64 bytes including framing. Price and quantity are unsigned integers scaled by 1e8.
 
 Command and reply bodies start with the venue ID and command sequence. A durable reply includes the original WAL sequence. A successful placement uses `CommittedPlaced`. Cancel uses `CommittedVenueCancelled` (111) with the cancelled quantity. Market lifecycle and rejected commands have their own committed reply templates. A `ProtocolError` is a separate session-level reply. In particular, `OutcomeExpired` means a prior result has aged out of the engine's deduplication window and requires reconciliation. A `NotLeader` redirect carries address family 0 (unknown), 4 or 6, a port and sixteen address bytes. IPv4 uses the first four bytes.
 
@@ -177,8 +180,7 @@ The feed contains trades, newly resting orders, cancellations, amendments,
 `MarketListed` (`204`), and `MarketStatusChanged` (`205`). `MarketListed` carries the complete
 definition of the newly active market. Both lifecycle messages have event index
 zero and replay from the same committed record as live publication. UDP
-multicast remains best effort; consumers recover through a separately served
-snapshot and WAL-derived replay stream.
+multicast is best effort. Consumers recover over the [TCP recovery endpoint](#tcp-recovery).
 
 `OrderAmended` (206) follows any trades from the same WAL record. Update
 the existing order to the reported price and resting quantity. When
@@ -186,24 +188,10 @@ the existing order to the reported price and resting quantity. When
 at the tail of the new price level. A zero resting quantity removes the
 order. The event also reports the original remaining quantity.
 
-`Engine::market_snapshot(market_id)` supplies that bootstrap snapshot at an
-exact durable WAL sequence. It contains the market status, public order IDs,
-prices, and remaining quantities, with bids and asks in price/time priority.
-`Engine::market_catalog()` supplies the full set of market definitions and
-statuses at a committed WAL sequence. Resume public replay with
-`RecoveryCursor::after_record(sequence)`. The embedding venue chooses the
-reliable snapshot and replay transport, such as HTTP or gRPC.
-
-Get an `Engine::committed_log()` handle from the engine and clone it for a
-recovery worker. `replay_public_batch` and `replay_private_batch` return a
-bounded range of complete WAL records and the commit watermark captured for
-that call. In a Raft cluster the watermark is the quorum commit index. Page
-from `RecoveryCursor::after_record(batch.through)`, even if the batch had no
-events. This advances past commands and Raft entries that produce no effects
-on the selected feed. If replay returns `CursorUnavailable`, bootstrap the
-public book from a fresh snapshot and resume from its completed record. For a
-private execution projection, bridge the gap with retained committed events
-or a reconciled venue checkpoint before resuming. [Derivatives reconciliation](derivatives-integration.md#recover-and-reconcile-after-a-gap-or-restart)
+Bootstrap a public order book with a market snapshot. Use the market catalog
+to discover definitions and statuses. When maintaining the catalog and books
+together, apply replay to each projection strictly after its own snapshot
+sequence.
 
 Open the live socket before requesting the snapshot. Use the WAL sequence of
 the first received live event as the handoff point. Replay through at least
@@ -239,40 +227,84 @@ sequence is one ACID engine transition. A projection buffers all
 completed WAL cursor. Discard any partial live record before replaying from
 that cursor.
 
-Live private events are emitted only after their source record is durable.
-`visit_private_events` is the canonical record visitor used by both live
-publication and `replay_private_events`, so recovery cannot reinterpret a
-transition differently. UDP remains best effort: a packet-sequence gap causes
-the consumer to stop applying live data and recover over a reliable channel.
+Private live and replay events carry the same committed effects and durable
+coordinates. Use an account snapshot to reconcile working orders at its
+reported WAL sequence. Apply executions after the venue ledger's saved
+cursor to recover balances and positions. If the cursor has expired, bridge
+the gap from a retained execution archive or a reconciled venue checkpoint.
+[Venue ledger recovery example](../../venue_rust_example/README.md#recover-the-venue-ledger)
 
-`Engine::account_snapshot(account)` returns the account's open orders at one
-committed WAL sequence. Use it to reconcile working orders and quantities.
-Recover balance and position state from the venue ledger and replay
-executions after the ledger's saved cursor. If that cursor has expired,
-bridge the gap from a retained execution archive or a reconciled venue
-checkpoint. The Rust example shows ledger updates in the same transaction as
-the replay cursor. [Venue ledger recovery](../../venue_rust_example/README.md#recover-the-venue-ledger)
+## TCP recovery
 
-## Runtime integration
+Enable the recovery listener on a private address with
+`lightfin --recovery-bind HOST:PORT`. A leader or follower serves its local
+committed prefix. In a Raft cluster a follower can lag other nodes. Use the
+returned WAL coordinates to decide when replay has reached the handoff
+point. Snapshots and replay are served on recovery threads.
 
-`lightfin-transport::UdpServer` owns one engine and one non-blocking UDP
-socket. The embedding process repeatedly calls `poll(now_millis)` on its
-chosen pinned thread and decides whether to busy-spin, yield, or park when no
-work arrives. A poll drains a bounded receive batch and then releases every
-response whose WAL sequence has become durable.
+Open a TCP connection and send one `RecoveryRequest` (401) using the
+[frame layout](#framing). Each response starts with one SBE frame. On
+success it is followed by the number and type of frames declared below.
+Read exactly those frames before accepting the response. A short response is
+incomplete and can be retried from the last applied cursor. The server closes
+the connection after responding. Recovery requests leave command sequences
+and the WAL untouched.
 
-Long-running processes call `UdpServer::checkpoint` to snapshot the engine and
-compact covered WAL segments without bypassing the server's command and event
-ordering. Any acknowledgements or events made durable by that call remain
-queued until the next `poll`.
+Set `venueId` to the authorized gateway ID and `operation` to one of the
+following values. Set unused fields to zero.
 
-The pending-response arena is allocated at startup and bounded. When it is
-full, new commands are not applied and receive `EngineUnavailable`; venues
-retry them unchanged. A UDP send failure may drop an acknowledgement because
-the identical retry recovers the durable outcome.
+| Operation | Value | `subjectId` | `walSequence` | `eventIndex` | `maxRecords` |
+| --- | ---: | --- | --- | --- | --- |
+| `MarketSnapshot` | 1 | Market ID as a 16-bit value | Minimum snapshot sequence | 0 | 0 |
+| `MarketCatalog` | 2 | 0 | Minimum snapshot sequence | 0 | 0 |
+| `AccountSnapshot` | 3 | Account ID | Minimum snapshot sequence | 0 | 0 |
+| `PublicReplay` | 4 | 0 | Cursor sequence | Cursor index | 1 through 128 |
+| `PrivateReplay` | 5 | 0 | Cursor sequence | Cursor index | 1 through 128 |
 
-`MarketDataPublisher` accepts either a multicast or unicast destination.
-`PrivateDataPublisher` serves the trusted private projection. Each stream
-epoch must change on publisher restart. Live publication and replay derive
-events through their respective canonical record visitors; WAL replay is
-intentionally cold-path and allocation-tolerant.
+### Snapshot responses
+
+Pass zero as the minimum snapshot sequence to accept any committed point.
+Each snapshot reports the exact WAL sequence represented by its rows.
+
+| Response | Template | Following frames |
+| --- | ---: | --- |
+| `MarketSnapshot` | 411 | `bidCount` bids followed by `askCount` asks, each a `MarketSnapshotOrder` (421). Bids descend by price and asks ascend. Each price level is in FIFO order. Rows contain public order IDs, price, and remaining quantity. |
+| `MarketCatalog` | 412 | `marketCount` frames of `MarketCatalogEntry` (422), ordered by market ID. Each gives the full definition and current status, including retired markets. |
+| `AccountSnapshot` | 413 | `orderCount` frames of `AccountSnapshotOrder` (423) for the requested account, ordered by priority sequence and order ID. Rows give the order ID, market, side, price, remaining quantity, and WAL sequence where the order gained its current priority. |
+
+### Replay responses
+
+The cursor is the last applied `(walSequence, eventIndex)`. Use index
+`4294967295` to mark a fully applied record, including a snapshot sequence.
+`(0, 4294967295)` starts at the beginning of a retained history. For a
+private projection, persist a completed-record cursor with the effects of
+that record.
+
+`ReplayPage` (414) is followed by `eventCount` public or private feed frames,
+in WAL sequence and event-index order. These use the existing feed templates
+with `streamEpoch` and `packetSequence` set to zero. Their WAL sequence and
+event index are identical to live UDP.
+
+The server scans up to `maxRecords` committed WAL records, counting the
+cursor's record if the cursor is partway through it. The page ends on a
+record boundary. `through` is the last sequence covered, and
+`committedThrough` is the commit watermark captured for the page. Requests
+caught up to the watermark return an empty page at that sequence. A page
+can also be empty when its range contains no events for the requested feed.
+Continue from `(through, 4294967295)` in both cases. Continue paging while
+`through < committedThrough` or until a required live handoff sequence is
+covered. When the node is behind the handoff sequence, wait or use another
+node in the same WAL history.
+
+### Recovery errors
+
+`RecoveryError` (415) is a complete reply with no following frames.
+
+| Code | Value | `watermark` |
+| --- | ---: | --- |
+| `InvalidRequest` | 1 | Zero. Check the template and request fields. A malformed length or truncated request can instead close the connection. |
+| `Unauthorized` | 2 | Zero. Check the source IP, gateway ID, and required grant. |
+| `UnknownMarket` | 3 | Zero. The requested market is absent at the served commit point. |
+| `CursorAhead` | 4 | The node's captured commit sequence. Wait or retry against a node in the same history that has reached the requested sequence. |
+| `CursorExpired` | 5 | First available WAL record. Resume at or after the completed record immediately preceding it. Bootstrap the public projection from fresh snapshots. Bridge private history with a retained archive or reconciled venue checkpoint. |
+| `Unavailable` | 6 | Zero. Retry the request. The node may be starting, installing a checkpoint, or servicing another snapshot. |

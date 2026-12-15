@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
     package="lightfin_sbe" id="77" version="3" semanticVersion="3.0"
-    description="Lightfin trusted venue commands, durable outcomes and feeds" byteOrder="littleEndian">
+    description="Lightfin trusted venue commands, durable outcomes, feeds and recovery" byteOrder="littleEndian">
   <types>
     <composite name="messageHeader">
       <type name="blockLength" primitiveType="uint16"/>
@@ -82,6 +82,21 @@
       <validValue name="EngineUnavailable">5</validValue>
       <validValue name="OutcomeExpired">6</validValue>
       <validValue name="Unauthorized">7</validValue>
+    </enum>
+    <enum name="RecoveryOperation" encodingType="uint8">
+      <validValue name="MarketSnapshot">1</validValue>
+      <validValue name="MarketCatalog">2</validValue>
+      <validValue name="AccountSnapshot">3</validValue>
+      <validValue name="PublicReplay">4</validValue>
+      <validValue name="PrivateReplay">5</validValue>
+    </enum>
+    <enum name="RecoveryErrorCode" encodingType="uint8">
+      <validValue name="InvalidRequest">1</validValue>
+      <validValue name="Unauthorized">2</validValue>
+      <validValue name="UnknownMarket">3</validValue>
+      <validValue name="CursorAhead">4</validValue>
+      <validValue name="CursorExpired">5</validValue>
+      <validValue name="Unavailable">6</validValue>
     </enum>
   </types>
   <sbe:message name="Place" id="1">
@@ -353,5 +368,57 @@
     <field name="filledQuantity" id="15" type="uint64"/>
     <field name="restingQuantity" id="16" type="uint64"/>
     <field name="priorityRetained" id="17" type="Boolean"/>
+  </sbe:message>
+  <sbe:message name="RecoveryRequest" id="401">
+    <field name="venueId" id="1" type="uint32"/>
+    <field name="operation" id="2" type="RecoveryOperation"/>
+    <field name="subjectId" id="3" type="uint64"/>
+    <field name="walSequence" id="4" type="uint64"/>
+    <field name="eventIndex" id="5" type="uint32"/>
+    <field name="maxRecords" id="6" type="uint16"/>
+  </sbe:message>
+  <sbe:message name="MarketSnapshot" id="411">
+    <field name="walSequence" id="1" type="uint64"/>
+    <field name="marketId" id="2" type="uint16"/>
+    <field name="status" id="3" type="MarketStatus"/>
+    <field name="bidCount" id="4" type="uint32"/>
+    <field name="askCount" id="5" type="uint32"/>
+  </sbe:message>
+  <sbe:message name="MarketCatalog" id="412">
+    <field name="walSequence" id="1" type="uint64"/>
+    <field name="marketCount" id="2" type="uint32"/>
+  </sbe:message>
+  <sbe:message name="AccountSnapshot" id="413">
+    <field name="walSequence" id="1" type="uint64"/>
+    <field name="accountId" id="2" type="uint64"/>
+    <field name="orderCount" id="3" type="uint32"/>
+  </sbe:message>
+  <sbe:message name="ReplayPage" id="414">
+    <field name="through" id="1" type="uint64"/>
+    <field name="committedThrough" id="2" type="uint64"/>
+    <field name="eventCount" id="3" type="uint32"/>
+  </sbe:message>
+  <sbe:message name="RecoveryError" id="415">
+    <field name="code" id="1" type="RecoveryErrorCode"/>
+    <field name="watermark" id="2" type="uint64"/>
+  </sbe:message>
+  <sbe:message name="MarketSnapshotOrder" id="421">
+    <field name="orderVenueId" id="1" type="uint32"/>
+    <field name="orderSequence" id="2" type="uint64"/>
+    <field name="price" id="3" type="uint64"/>
+    <field name="quantity" id="4" type="uint64"/>
+  </sbe:message>
+  <sbe:message name="MarketCatalogEntry" id="422">
+    <field name="definition" id="1" type="MarketDefinition"/>
+    <field name="status" id="2" type="MarketStatus"/>
+  </sbe:message>
+  <sbe:message name="AccountSnapshotOrder" id="423">
+    <field name="orderVenueId" id="1" type="uint32"/>
+    <field name="orderSequence" id="2" type="uint64"/>
+    <field name="price" id="3" type="uint64"/>
+    <field name="quantity" id="4" type="uint64"/>
+    <field name="marketId" id="5" type="uint16"/>
+    <field name="side" id="6" type="Side"/>
+    <field name="prioritySequence" id="7" type="uint64"/>
   </sbe:message>
 </sbe:messageSchema>

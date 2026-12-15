@@ -1,14 +1,11 @@
-#[cfg(unix)]
 mod projection;
-#[cfg(unix)]
 mod recovery;
 
-#[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
     use clap::Parser;
-    use lightfin_venue_sdk::{PrivateFeed, outbox::Outbox, wire::Request};
+    use lightfin_venue_sdk::{PrivateFeed, RecoveryClient, outbox::Outbox, wire::Request};
     use venue_rust_example::{ORDERS, SCALE, TIMEOUT, connect, print_placement};
 
     #[derive(Parser)]
@@ -17,8 +14,10 @@ fn main() -> anyhow::Result<()> {
         engine: Vec<SocketAddr>,
         #[arg(long, default_value = "127.0.0.1:9102")]
         private_data_listen: SocketAddr,
-        #[arg(long)]
-        recovery_socket: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:9200")]
+        recovery: SocketAddr,
+        #[arg(long, default_value_t = 7)]
+        recovery_gateway: u32,
         #[arg(long, default_value = "ledger.redb")]
         projection: PathBuf,
         #[arg(long, default_value = "venue.wal")]
@@ -29,7 +28,8 @@ fn main() -> anyhow::Result<()> {
     let mut feed = PrivateFeed::bind(args.private_data_listen)?;
     feed.set_read_timeout(Some(Duration::from_millis(250)))?;
     let ledger = projection::Ledger::open(&args.projection)?;
-    let mut recovery = recovery::Recovery::new(&ledger, &args.recovery_socket)?;
+    let recovery_client = RecoveryClient::new(args.recovery, args.recovery_gateway, TIMEOUT);
+    let mut recovery = recovery::Recovery::new(&ledger, recovery_client)?;
     recovery.catch_up(0)?;
 
     let mut client = connect(&args.engine)?;
@@ -63,9 +63,4 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(not(unix))]
-fn main() -> anyhow::Result<()> {
-    anyhow::bail!("this ledger example uses a Unix recovery socket");
 }

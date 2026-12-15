@@ -9,7 +9,7 @@ Use Ansible to deploy Lightfin from a control machine over SSH. Each Ubuntu vote
 
 Provision three Ubuntu Server 26.04 LTS hosts with the same CPU architecture, stable private IPv4 addresses, and a prepared persistent SSD filesystem per voter. Use separate physical hosts, or separate availability zones if the cluster must survive the loss of a zone. Three voters require two for quorum. [Ubuntu 26.04 LTS release notes](https://documentation.ubuntu.com/release-notes/26.04/)
 
-Allow TCP `7001` between voters for replication and UDP `9000` between voters and from trusted gateways and health clients. Use a private network that enforces source IP ownership. Expose the public API through the venue gateway.
+Allow TCP `7001` between voters for replication and UDP `9000` between voters and from trusted gateways and health clients. Use a private network that enforces source IP ownership. Expose the public API through the venue gateway. To serve feed recovery, add `--recovery-bind PRIVATE_IP:9200` to the voter's service command via a systemd drop-in and allow TCP `9200` from authorized gateways. Configure the recovery grants on every voter that serves the endpoint. [Recovery protocol](../../reference/protocol/#recover-feeds-over-tcp)
 
 On each host, use `lsblk -o NAME,SIZE,FSTYPE,UUID,MOUNTPOINTS` to identify the prepared WAL filesystem. The playbook mounts it at `/var/lib/lightfin` and verifies the filesystem UUID. Keep each voter ID paired with its own WAL storage across restarts and upgrades.
 

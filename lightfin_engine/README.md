@@ -34,7 +34,8 @@ from committed executions.
   commit into the engine's visibility gate, and the `DriverService` that runs
   it off the matching thread; see `docs/replication.md`.
 - `crates/server` - the `lightfin` binary, which runs the poll loop in
-  standalone or replicated mode, and `lightfin-recovery`, which archives,
+  standalone or replicated mode and can serve committed snapshots and replay
+  over TCP with `--recovery-bind`, and `lightfin-recovery`, which archives,
   retains, and reports on committed Raft checkpoints offline; see
   `docs/cluster-recovery.md`.
 - `crates/admin` - Lightfin Admin, the operations dashboard, operator API,

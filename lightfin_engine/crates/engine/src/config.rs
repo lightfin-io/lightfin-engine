@@ -38,7 +38,7 @@ pub struct VenueConfig {
     pub venue_id: String,
     #[serde(rename = "market", default)]
     pub markets: Vec<Market>,
-    /// Command-plane grants. These can change without changing WAL identity.
+    /// Gateway grants for the trusted command and recovery planes. These can change without changing WAL identity.
     #[serde(rename = "gateway", default)]
     pub gateways: Vec<GatewayConfig>,
 }
@@ -48,7 +48,7 @@ pub struct VenueConfig {
 pub struct GatewayConfig {
     /// Stable numeric identity of the gateway's command sequence stream.
     pub venue_id: VenueId,
-    /// Source addresses on the trusted command network.
+    /// Source addresses on the trusted venue network.
     pub source_ips: Vec<IpAddr>,
     pub permissions: Vec<GatewayPermission>,
 }
@@ -58,6 +58,8 @@ pub struct GatewayConfig {
 pub enum GatewayPermission {
     Trading,
     MarketAdministration,
+    PublicRecovery,
+    PrivateRecovery,
 }
 
 /// A tradable instrument and its matching parameters.
@@ -167,6 +169,11 @@ impl VenueConfig {
 
 impl Market {
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.symbol.trim().is_empty() || self.symbol.len() > 24 || self.symbol.contains('\0') {
+            return Err(ConfigError::InvalidMarket(
+                "market symbol must be nonblank UTF-8 of at most 24 bytes without NUL".to_string(),
+            ));
+        }
         if self.tick_size == 0 || self.lot_size == 0 || self.min_order_size == 0 {
             return Err(ConfigError::InvalidMarket(format!(
                 "{} has a zero tick, lot, or minimum",

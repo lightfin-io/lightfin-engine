@@ -2,7 +2,7 @@
 name = "lightfin_sbe"
 version = "0.1.0"
 authors = ["sbetool"]
-description = "Lightfin trusted venue commands, durable outcomes and feeds"
+description = "Lightfin trusted venue commands, durable outcomes, feeds and recovery"
 edition = "2021"
 
 [lib]

@@ -1,30 +1,5 @@
 # TODO
 
-## Serve snapshots and replay from the `lightfin` server
-
-The shipped server publishes best-effort UDP feeds but offers no reliable
-channel to repair them. `Engine::market_snapshot`, `account_snapshot`, and
-`replay_public_batch`/`replay_private_batch` are only reachable in-process,
-and the only working recovery path is the standalone
-`crates/transport/examples/venue_recovery.rs`, which embeds a single-instance
-engine behind an ad-hoc Unix socket. A clustered venue that sees a feed gap
-(the EC2 runs dropped up to 1,538 private events in one trial) cannot recover
-without writing its own embedder.
-
-- Add a reliable request/response endpoint (TCP, SBE-framed) to the server for
-  market snapshots, the market catalog, account snapshots, and bounded
-  public/private replay pages from a `RecoveryCursor`.
-- Serve it from followers as well as the leader, gated on the committed
-  watermark, so recovery traffic stays off the matching thread.
-- Authorize it with the gateway grants, and add a separate permission for the
-  private feed.
-- Port `venue-ledger` recovery and the SDK to it, and retire the example
-  embedder.
-- Rewrite the recovery sections of `docs/protocol.md` against the wire
-  messages. They currently tell venues to call Rust APIs, which breaks the
-  rule that venue protocol docs stay language-independent. Move the embedding
-  API notes to `docs/engine.md`.
-
 ## Tolerate a torn WAL tail that fails its CRC
 
 `repair_tail_and_max_seq` repairs a tail that ends mid-entry, but a crash can

@@ -1142,3 +1142,99 @@ async fn self_trade_prevention_halts_the_walk_and_preserves_the_maker() {
 
     assert_eq!(engine.open_order(order(1, 1)).unwrap().quantity, qty(2));
 }
+
+#[tokio::test]
+async fn the_snapshot_reader_stops_at_commit_and_reloads_after_a_checkpoint() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::sync_channel;
+
+    use engine::{ReplicatedLog, SnapshotReadError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let mut writer = Engine::open(config.clone()).unwrap();
+    let first = writer
+        .submit(
+            limit(
+                cmd(1, 1),
+                order(1, 1),
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty(2),
+            ),
+            0,
+        )
+        .unwrap();
+    let committed = Arc::new(AtomicU64::new(first.sequence));
+    first.confirm().await.unwrap();
+    let second = writer
+        .submit(
+            limit(
+                cmd(1, 2),
+                order(1, 2),
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty(1),
+            ),
+            0,
+        )
+        .unwrap();
+    let head = second.sequence;
+    second.confirm().await.unwrap();
+    drop(writer);
+
+    // Both records are durable on this node, but initially only the first
+    // order is committed. A fresh reader must not use the durable head.
+    let wal = Arc::new(
+        wal::Wal::open(wal::WalConfig {
+            dir: dir.path().to_path_buf(),
+            segment_max_bytes: config.wal.segment_max_bytes,
+            flush_interval: config.wal.flush_interval,
+            max_batch: config.wal.max_batch,
+            queue_capacity: config.wal.queue_capacity,
+            sync: config.wal.sync,
+        })
+        .unwrap(),
+    );
+    let (proposals, _) = sync_channel(1);
+    let replica = Engine::open_replicated(
+        config.clone(),
+        ReplicatedLog::new(
+            wal,
+            head + 1,
+            proposals,
+            1,
+            committed.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        committed.load(Ordering::Acquire),
+        false,
+    )
+    .unwrap();
+    let mut snapshots = replica.committed_snapshots();
+    let first = snapshots.read(0).unwrap().market(MARKET).unwrap();
+    assert_eq!(first.asks.len(), 1);
+    assert_eq!(first.wal_sequence, head - 1);
+    assert!(matches!(
+        snapshots.read(head),
+        Err(SnapshotReadError::Ahead { .. })
+    ));
+    drop(replica);
+
+    let mut writer = Engine::open(config).unwrap();
+    assert_eq!(writer.checkpoint().await.unwrap(), head);
+    // Snapshot installation can publish the file before the node advances
+    // its local commit watermark. During that window the read must fail.
+    assert!(matches!(
+        snapshots.read(0),
+        Err(SnapshotReadError::Unavailable)
+    ));
+    committed.store(head, Ordering::Release);
+    assert_eq!(
+        snapshots.read(head).unwrap().market(MARKET).unwrap(),
+        writer.market_snapshot(MARKET).unwrap(),
+    );
+}

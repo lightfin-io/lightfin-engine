@@ -127,22 +127,40 @@ CPU-affinity and idle policy, socket configuration, shutdown, and any public
 REST/WebSocket/FIX API.
 
 Committed records produce sequenced public market-data and private account
-events only after their WAL sequence is durable. Both live publication and
-cold replay use the same record visitors. UDP consumers detect packet gaps
-and obtain replay over a venue-supplied reliable connection.
+events. The shipped server can serve snapshots and replay from the local
+committed WAL on a leader or a follower. Enable it with `--recovery-bind`.
+The TCP server builds snapshots in a read-side state machine that reuses
+`EngineState::apply` and caches its own books. It loads a checkpoint if the
+WAL has compacted past its cache. Recovery work runs on separate threads
+and does not acquire the matching engine. Provision memory for the read-side
+books on nodes serving snapshots. [TCP recovery protocol](protocol.md#tcp-recovery)
 
-Public recovery starts from `Engine::market_snapshot(market_id)`, a complete
-L3 book tagged with its durable WAL sequence, then resumes
-`replay_public_events` after that record. The snapshot includes market status,
-public order IDs, prices, and remaining quantities. Bids and asks are in exact
-price/time priority. `Engine::market_catalog()` provides the committed market
-definitions and statuses for discovery. Private recovery starts from
-`Engine::account_snapshot(account)` and resumes `replay_private_events`.
+### Embedding APIs
 
-The server exposes `UdpServer::checkpoint` so a long-running embedding process
-can establish a durable snapshot boundary and compact covered WAL segments
-without taking mutable ownership of the engine. A checkpoint does not publish
-or send pending durable output; the next `poll` preserves normal WAL order.
+An embedder can call `Engine::market_snapshot(market_id)`,
+`Engine::market_catalog()`, and `Engine::account_snapshot(account)` on its
+engine. The methods reject reads when the applied state is ahead of the
+commit watermark. Use `Engine::committed_snapshots()` to create an independent
+read-side cache and move it to a recovery worker. The snapshot's WAL sequence
+marks its entire record as applied.
+
+Pass `Engine::committed_log()` to a recovery worker for feed replay.
+`replay_public_batch` and `replay_private_batch` bound each page by WAL record
+count. Continue with `RecoveryCursor::after_record(batch.through)` even when
+the page contains no events. The unbounded `replay_public_events` and
+`replay_private_events` variants visit the whole retained range. Live
+publication and replay use the same record visitors.
+
+`lightfin-transport::UdpServer` owns the command socket and engine. An embedder
+calls `poll(now_millis)` on its chosen thread, with its own idle strategy. A
+poll drains a bounded receive batch and releases committed responses. When
+the pending-response buffer is full, commands receive `EngineUnavailable`
+and can be retried unchanged. `MarketDataPublisher` and
+`PrivateDataPublisher` accept unicast or multicast destinations.
+
+Use `UdpServer::checkpoint` to establish a durable snapshot boundary and
+compact covered WAL segments. The next `poll` releases pending committed
+output in WAL order.
 
 ## Durable state identity
 

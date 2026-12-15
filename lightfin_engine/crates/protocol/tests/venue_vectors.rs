@@ -29,6 +29,30 @@ fn published_venue_vectors_round_trip() {
             | "CommandRejected" => {
                 encode_private_event(&decode_private_event(&bytes).unwrap(), &mut out)
             }
+            "RecoveryRequest" => {
+                let request = decode_recovery_request(&bytes).unwrap();
+                assert_eq!(
+                    request,
+                    RecoveryRequest {
+                        venue_id: 7,
+                        operation: RecoveryOperation::PrivateReplay {
+                            after: RecoveryCursor::after_record(22),
+                            max_records: 128,
+                        },
+                    }
+                );
+                encode_recovery_request(&request, &mut out)
+            }
+            "MarketSnapshot"
+            | "MarketCatalog"
+            | "AccountSnapshot"
+            | "ReplayPage"
+            | "RecoveryError"
+            | "MarketSnapshotOrder"
+            | "MarketCatalogEntry"
+            | "AccountSnapshotOrder" => {
+                encode_recovery_message(&decode_recovery_message(&bytes).unwrap(), &mut out)
+            }
             _ => encode_response(&decode_response(&bytes).unwrap(), &mut out),
         }
         .unwrap();

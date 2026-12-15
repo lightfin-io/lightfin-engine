@@ -1,7 +1,7 @@
 # Lightfin Rust venue SDK
 
-`lightfin-venue-sdk` is a blocking Rust client for the trusted venue UDP
-protocol. It uses the same FIX SBE codecs as the engine. The venue gateway
+`lightfin-venue-sdk` is a blocking Rust client for Lightfin's trusted
+UDP command and feed planes and TCP recovery endpoint. It uses the same FIX SBE codecs as the engine. The venue gateway
 owns user authorization, pre-trade checks, settlement, and its public API.
 [Gateway protocol](../../lightfin_engine/docs/protocol.md) · [Venue clearing](../../lightfin_engine/docs/venue-cleared-matching.md)
 
@@ -103,6 +103,33 @@ packed frames and reports gaps or epoch changes. On either discontinuity,
 recover from the last applied WAL coordinate before applying more live events.
 Apply a private WAL record only after receiving all `event_count` events.
 [Public feed handoff](../../lightfin_engine/docs/protocol.md#public-market-data-exhaust) · [Private account feed](../../lightfin_engine/docs/protocol.md#private-account-state-plane)
+
+## Recover snapshots and replay
+
+Create a `RecoveryClient` with a node's TCP recovery address, your gateway ID,
+and an I/O timeout. Use `market_catalog`, `market_snapshot`, or
+`account_snapshot` for committed snapshots. Pass zero to accept any snapshot
+sequence or a minimum sequence to reject a lagging node. Public recovery
+requires `public_recovery`. Private replay and account snapshots require
+`private_recovery`.
+
+```rust
+use std::time::Duration;
+use lightfin_venue_sdk::{Error, RecoveryClient, ReplayPage, wire::{PrivateEventFrame, RecoveryCursor}};
+
+fn page(client: &RecoveryClient, saved_sequence: u64) -> Result<ReplayPage<PrivateEventFrame>, Error> {
+    client.replay_private(RecoveryCursor::after_record(saved_sequence), 128)
+}
+
+let client = RecoveryClient::new("127.0.0.1:9200".parse().unwrap(), 7, Duration::from_secs(3));
+```
+
+Advance to `page.next_cursor()` after applying the page's events, including
+an empty page. `page.committed_through` is the node's sampled watermark. On
+`Error::RecoveryRefused` with `CursorAhead`, wait or use another configured
+node in the same history. On `CursorExpired`, restore a public snapshot or
+bridge private history from a reconciled venue checkpoint or archive.
+[TCP recovery protocol](../../lightfin_engine/docs/protocol.md#tcp-recovery)
 
 ## Run the examples
 

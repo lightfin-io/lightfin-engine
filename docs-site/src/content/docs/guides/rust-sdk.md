@@ -55,4 +55,6 @@ Keep one outbox per engine history. An outbox holds one pending operation per ga
 
 Bind a `MarketFeed` for public order and trade events and a `PrivateFeed` for account effects. On multicast, supply the multicast interface when you subscribe. A `read()` yields an event and an optional discontinuity. If you see a gap or a new epoch, recover from your last fully applied write-ahead log (WAL) record before applying further live events.
 
+Use `RecoveryClient` with a node's TCP recovery address and your gateway ID. Request a snapshot or page with `replay_public` or `replay_private`. Resume from `ReplayPage::next_cursor()` after applying the page, including empty pages. [TCP recovery protocol](../../reference/protocol/#recover-feeds-over-tcp)
+
 For private events, apply the entire record and update your replay cursor in the same venue transaction. See [venue integration](../../concepts/venue-integration/) for the full handoff.

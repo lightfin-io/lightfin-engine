@@ -28,6 +28,6 @@ A receipt answers one command. Use the private stream in WAL order to apply effe
 
 Within one engine history, `(wal_sequence, fill_index)` identifies a fill. Include the history identity when you persist keys across deployments or reseeds. A new leader continues the same history and uses a new live feed epoch.
 
-When a feed gaps or changes epoch, recover from the last fully applied record over a reliable connection. The engine provides snapshot and replay primitives for a venue to expose through its own recovery service. Retain the execution and outcome history your venue needs beyond engine compaction. If a cursor has expired, reconcile from a trusted venue checkpoint or retained execution archive before rejoining the live feed.
+When a feed gaps or changes epoch, recover from the last fully applied record over a reliable connection. Use a node's TCP recovery endpoint for committed snapshots and replay. Retain the execution and outcome history your venue needs beyond engine compaction. If a cursor has expired, reconcile from a trusted venue checkpoint or retained execution archive before rejoining the live feed.
 
 [Venue clearing details](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/venue-cleared-matching.md) · [Derivatives integration](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/derivatives-integration.md) · [Working Rust ledger example](https://github.com/lightfin-io/lightfin-engine/tree/main/venue_rust_example#recover-the-venue-ledger)

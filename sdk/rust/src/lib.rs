@@ -31,13 +31,14 @@
 //!
 //! Use a [MarketFeed] for public book and trade events and a [PrivateFeed] for
 //! account effects. On a [Discontinuity], recover from your last fully applied
-//! WAL record using the venue's replay service before applying live events.
+//! WAL record using a [RecoveryClient] before applying live events.
 //! Use the [wire protocol](../lightfin_protocol/index.html) reference for
 //! command, reply, and event types exposed through `wire`.
 
 mod batch;
 mod client;
 mod feed;
+mod recovery;
 
 #[cfg(feature = "outbox")]
 pub mod outbox;
@@ -46,15 +47,23 @@ pub use batch::{Batch, MAX_BATCH};
 pub use client::{Client, Reply};
 pub use feed::{Discontinuity, Feed, MarketFeed, MulticastInterface, PrivateFeed};
 pub use lightfin_protocol as wire;
+pub use recovery::{AccountSnapshot, MarketCatalog, MarketSnapshot, RecoveryClient, ReplayPage};
 
 use std::{io, net::SocketAddr};
 
 use thiserror::Error;
-use wire::{CodecError, ProtocolErrorCode};
+use wire::{CodecError, ProtocolErrorCode, RecoveryErrorCode};
 
 /// A local transport or codec failure, or a protocol response that interrupted an exchange.
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("recovery request refused: {code:?} (watermark {watermark})")]
+    RecoveryRefused {
+        code: RecoveryErrorCode,
+        watermark: u64,
+    },
+    #[error("invalid recovery response: {0}")]
+    InvalidRecovery(&'static str),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]

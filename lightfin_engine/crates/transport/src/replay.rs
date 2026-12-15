@@ -6,30 +6,7 @@ use thiserror::Error;
 
 use crate::{PrivatePublishError, PublishError, visit_private_events, visit_public_events};
 
-/// Last event a consumer applied. Replay emits events strictly after this
-/// coordinate. `event_index == u32::MAX` means the entire WAL record was
-/// applied, which allows replay to start after a compacted snapshot boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecoveryCursor {
-    pub wal_sequence: u64,
-    pub event_index: u32,
-}
-
-impl RecoveryCursor {
-    pub const fn after_event(wal_sequence: u64, event_index: u32) -> Self {
-        Self {
-            wal_sequence,
-            event_index,
-        }
-    }
-
-    pub const fn after_record(wal_sequence: u64) -> Self {
-        Self {
-            wal_sequence,
-            event_index: u32::MAX,
-        }
-    }
-}
+pub use lightfin_protocol::RecoveryCursor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryEvent {
@@ -64,6 +41,8 @@ pub struct ReplayBatch {
 
 #[derive(Debug, Error)]
 pub enum ReplayError {
+    #[error("the latest snapshot is ahead of the local commit watermark")]
+    SnapshotAhead,
     #[error("WAL recovery failed: {0}")]
     Wal(#[from] wal::WalError),
     #[error("durable record decode failed: {0}")]
@@ -205,18 +184,21 @@ fn committed_entries(
 ) -> Result<(Vec<wal::WalEntry>, ReplayBatch), ReplayError> {
     let committed_through = log.commit_sequence();
     let dir = log.directory();
+    if max_records.is_some()
+        && let Some(cursor) = after
+        && cursor.wal_sequence > committed_through
+    {
+        return Err(ReplayError::CursorAhead {
+            requested: cursor.wal_sequence,
+            committed_through,
+        });
+    }
     let mut snapshot = wal::latest_snapshot_seq(dir)?.unwrap_or(0);
     loop {
-        let start = replay_start(after, snapshot)?;
-        if max_records.is_some()
-            && let Some(cursor) = after
-            && cursor.wal_sequence > committed_through
-        {
-            return Err(ReplayError::CursorAhead {
-                requested: cursor.wal_sequence,
-                committed_through,
-            });
+        if snapshot > committed_through {
+            return Err(ReplayError::SnapshotAhead);
         }
+        let start = replay_start(after, snapshot)?;
         let through = max_records.map_or(committed_through, |limit| {
             start.saturating_add(limit.get()).min(committed_through)
         });

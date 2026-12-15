@@ -36,7 +36,7 @@ mod writer;
 pub use error::WalError;
 pub use recovery::{
     HardState, WalSnapshot, claim_next_leader_term, copy_committed_checkpoint, latest_snapshot_seq,
-    load_latest_snapshot, read_hard_state, replay, replay_after, replay_through,
+    load_latest_snapshot, read_hard_state, replay, replay_after, replay_through, visit_through,
     write_consensus_snapshot, write_hard_state, write_snapshot,
 };
 pub use segment::{EntryKind, WalEntry};

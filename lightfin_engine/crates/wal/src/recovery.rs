@@ -34,6 +34,16 @@ pub fn replay_through(dir: &Path, after: u64, through: u64) -> Result<Vec<WalEnt
     replay_range(dir, Some(after), Some(through))
 }
 
+/// Visits the complete range `(after, through]` without buffering the range.
+pub fn visit_through<E: From<WalError>>(
+    dir: &Path,
+    after: u64,
+    through: u64,
+    visit: impl FnMut(WalEntry) -> Result<(), E>,
+) -> Result<(), E> {
+    visit_entries(dir, Some(after), Some(through), visit)
+}
+
 fn replay_range(
     dir: &Path,
     after_seq: Option<u64>,
@@ -42,17 +52,17 @@ fn replay_range(
     let mut out = Vec::new();
     visit_entries(dir, after_seq, through, |entry| {
         out.push(entry);
-        Ok(())
+        Ok::<(), WalError>(())
     })?;
     Ok(out)
 }
 
-fn visit_entries(
+fn visit_entries<E: From<WalError>>(
     dir: &Path,
     after_seq: Option<u64>,
     through: Option<u64>,
-    mut visit: impl FnMut(WalEntry) -> Result<(), WalError>,
-) -> Result<(), WalError> {
+    mut visit: impl FnMut(WalEntry) -> Result<(), E>,
+) -> Result<(), E> {
     if matches!((after_seq, through), (Some(after), Some(through)) if after >= through) {
         return Ok(());
     }
@@ -69,7 +79,7 @@ fn visit_entries(
         if through.is_some_and(|through| *start > through) {
             break;
         }
-        let file = File::open(path)?;
+        let file = File::open(path).map_err(WalError::from)?;
         let mut reader = BufReader::new(file);
         match read_segment_header(&mut reader).map_err(|error| entry_error(path, error))? {
             HeaderOutcome::Valid => {}
@@ -91,7 +101,8 @@ fn visit_entries(
                                     "non-contiguous sequence: expected {expected}, found {}",
                                     entry.index
                                 ),
-                            });
+                            }
+                            .into());
                         }
                     }
                     previous_seq = Some(entry.index);
@@ -119,7 +130,8 @@ fn visit_entries(
         return Err(WalError::Corrupt {
             path: dir.to_path_buf(),
             reason: format!("missing entries after {previous_seq:?} through {through}"),
-        });
+        }
+        .into());
     }
     Ok(())
 }

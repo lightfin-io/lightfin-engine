@@ -23,7 +23,7 @@ permissions = ["trading"]
 [[gateway]]
 venue_id = 7
 source_ips = ["127.0.0.1"]
-permissions = ["trading"]
+permissions = ["trading", "public_recovery", "private_recovery"]
 
 [[gateway]]
 venue_id = 8

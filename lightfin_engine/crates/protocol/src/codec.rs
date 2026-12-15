@@ -53,6 +53,9 @@ macro_rules! encode {
     }}
 }
 
+mod recovery;
+pub use recovery::*;
+
 fn put_market<'a, P: sbe::Writer<'a> + Default>(
     mut field: sbe::market_definition_codec::MarketDefinitionEncoder<P>,
     v: MarketDefinition,

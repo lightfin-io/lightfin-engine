@@ -25,7 +25,8 @@ mod replay;
 pub mod udp;
 
 pub use market_data::{
-    MarketDataCounters, MarketDataPublisher, PublishError, PublishResult, visit_public_events,
+    MarketDataCounters, MarketDataPublisher, PublishError, PublishResult, market_definition,
+    visit_public_events,
 };
 pub use private_data::{
     PrivateDataCounters, PrivateDataPublisher, PrivatePublishError, PrivatePublishResult,
@@ -36,7 +37,7 @@ pub use replay::{
     replay_private_batch, replay_private_events, replay_public_batch, replay_public_events,
 };
 
-use gateway_access::GatewayAccess;
+pub use gateway_access::GatewayAccess;
 
 const RECEIVE_BUFFER_LEN: usize = wire::MAX_PACKED_DATAGRAM_LEN + 1;
 
@@ -440,7 +441,7 @@ impl UdpServer {
         if frame.venue_id == 0 || frame.sequence == 0 {
             return self.protocol_error(source, &frame, wire::ProtocolErrorCode::InvalidField);
         }
-        if !self.gateway_access.allows(&frame, source.ip()) {
+        if !self.gateway_access.allows_command(&frame, source.ip()) {
             self.counters.unauthorized_requests += 1;
             return self.protocol_error(source, &frame, wire::ProtocolErrorCode::Unauthorized);
         }
@@ -801,7 +802,7 @@ fn to_engine_command(
     }
 }
 
-fn wire_market_status(status: MarketStatus) -> wire::MarketStatus {
+pub fn wire_market_status(status: MarketStatus) -> wire::MarketStatus {
     match status {
         MarketStatus::Active => wire::MarketStatus::Active,
         MarketStatus::Paused => wire::MarketStatus::Paused,

@@ -8,6 +8,8 @@
 //! - a best-effort **public market-data** feed (trades, rests, cancels);
 //! - a best-effort **private account** feed (executions and order outcomes).
 //!
+//! A separate TCP listener can serve snapshots and replay from the committed WAL.
+//!
 //! The command plane is request/response and only acknowledges a command once
 //! its engine record is committed. The two feeds carry the committed effects
 //! of those records in WAL order. A venue gateway consumes all three; see
@@ -26,6 +28,7 @@
 //! showcase - it is the smallest correct way to run the engine.
 
 mod catalog;
+mod recovery;
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -51,7 +54,7 @@ const QUIESCE_TIMEOUT: Duration = Duration::from_millis(100);
 /// Interval between replicated-mode transport stats lines.
 const STATS_SECS: u64 = 5;
 
-/// Run a Lightfin engine instance over UDP.
+/// Run a Lightfin engine instance with UDP commands and feeds and optional TCP recovery.
 #[derive(Debug, Parser)]
 #[command(name = "lightfin", version, about)]
 struct Args {
@@ -66,6 +69,10 @@ struct Args {
     /// Address the command plane listens on.
     #[arg(long, default_value = "127.0.0.1:9000")]
     bind: SocketAddr,
+
+    /// TCP address for committed snapshots and feed replay. Omit to disable.
+    #[arg(long)]
+    recovery_bind: Option<SocketAddr>,
 
     /// Destination for the public market-data feed. Omit to disable it.
     #[arg(long)]
@@ -314,6 +321,11 @@ fn run_local(mut server: UdpServer, args: &Args, shutdown: &AtomicBool) -> anyho
         .context("building runtime")?;
     let mut idle = idle(args);
     let mut checkpoint = Every::secs(args.checkpoint_secs);
+    let _recovery = args
+        .recovery_bind
+        .map(|bind| recovery::Server::start(bind, server.engine()))
+        .transpose()
+        .context("starting recovery endpoint")?;
     let mut catalog = catalog::Publisher::new(args.market_catalog_report.clone())?;
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -456,8 +468,7 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
     )?;
     let mut server = build_server(follower, args)?;
     server.set_leader(false);
-    // Committed reads must be confirmed by a consensus ReadIndex before they
-    // are served, so a deposed or partitioned leader cannot answer stale.
+    // The command plane starts serving after the leader commits its term barrier.
     let mut serving = false;
     let mut snapshot_gen = service.shared().installed_snapshot_generation();
     let mut committed_buf: Vec<CommittedEntry> = Vec::new();
@@ -467,6 +478,11 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
     let mut quiesce_since: Option<Instant> = None;
     let mut stats = Every::secs(STATS_SECS);
     let mut max_pass = Duration::ZERO;
+    let _recovery = args
+        .recovery_bind
+        .map(|bind| recovery::Server::start(bind, server.engine()))
+        .transpose()
+        .context("starting recovery endpoint")?;
     let mut catalog = catalog::Publisher::new(args.market_catalog_report.clone())?;
 
     while !shutdown.load(Ordering::Relaxed) {

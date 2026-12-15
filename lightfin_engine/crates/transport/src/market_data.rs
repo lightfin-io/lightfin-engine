@@ -246,7 +246,7 @@ pub fn visit_public_events(
     Ok(count)
 }
 
-fn market_definition(market: &Market) -> Result<wire::MarketDefinition, wire::CodecError> {
+pub fn market_definition(market: &Market) -> Result<wire::MarketDefinition, wire::CodecError> {
     fn padded<const N: usize>(name: &str) -> Result<[u8; N], wire::CodecError> {
         let mut bytes = [0; N];
         bytes

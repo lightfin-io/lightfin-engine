@@ -16,6 +16,7 @@ engine = { package = "lightfin-engine", path = "../engine" }
 consensus = { package = "lightfin-consensus", path = "../consensus" }
 wal = { package = "lightfin-wal", path = "../wal" }
 lightfin-transport = { path = "../transport" }
+lightfin-protocol = { path = "../protocol" }
 anyhow = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
@@ -25,3 +26,6 @@ serde_json = { workspace = true }
 signal-hook = "0.4"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+lightfin-venue-sdk = { path = "../../../sdk/rust", default-features = false }

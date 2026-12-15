@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::fs::File;
 use std::path::Path;
 
@@ -46,6 +47,7 @@ impl Ledger {
             meta.insert(CURSOR, 0)?;
         }
         transaction.commit()?;
+        #[cfg(unix)]
         File::open(
             path.canonicalize()?
                 .parent()

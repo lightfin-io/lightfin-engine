@@ -5,6 +5,8 @@
 
 use ::core::convert::TryInto;
 
+pub mod account_snapshot_codec;
+pub mod account_snapshot_order_codec;
 pub mod amend_codec;
 pub mod boolean;
 pub mod cancel_codec;
@@ -18,8 +20,12 @@ pub mod disposition;
 pub mod health_request_codec;
 pub mod health_response_codec;
 pub mod list_market_codec;
+pub mod market_catalog_codec;
+pub mod market_catalog_entry_codec;
 pub mod market_definition_codec;
 pub mod market_listed_codec;
+pub mod market_snapshot_codec;
+pub mod market_snapshot_order_codec;
 pub mod market_status;
 pub mod market_status_changed_codec;
 pub mod message_header_codec;
@@ -32,7 +38,12 @@ pub mod order_type;
 pub mod place_codec;
 pub mod protocol_error_code;
 pub mod protocol_error_codec;
+pub mod recovery_error_code;
+pub mod recovery_error_codec;
+pub mod recovery_operation;
+pub mod recovery_request_codec;
 pub mod rejection_code;
+pub mod replay_page_codec;
 pub mod set_market_status_codec;
 pub mod side;
 pub mod time_in_force;
