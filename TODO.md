@@ -31,13 +31,9 @@ up to 64 MiB per connection. The deploy guide relies on network rules alone.
 ## Remove per-command allocations from the ack path
 
 Each command allocates an `Arc<[u8]>` for its WAL payload, and each placement
-with fills allocates a `Vec<RecordedFill>`. `UdpServer::pending` is a sorted
-`Vec` drained from the front on every flush, which shifts every still-pending
-entry of about 330 bytes.
+with fills allocates a `Vec<RecordedFill>`.
 
 - Use the WAL's `append_recyclable` with a payload pool on the leader.
-- Make `pending` a ring buffer (`VecDeque`) and keep the sorted insert for
-  replayed duplicates.
 - Record before/after numbers with `order_hot_path` and the EC2 loadgen run.
 
 ## Scale past one matching core

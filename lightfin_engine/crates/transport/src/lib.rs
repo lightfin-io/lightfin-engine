@@ -6,7 +6,7 @@
 //! in-order command to the single engine writer, and emits responses whose
 //! WAL sequence is committed. All per-command storage is preallocated.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 
@@ -127,7 +127,7 @@ pub struct UdpServer {
     health_sources: HashSet<IpAddr>,
     allow_loopback_health: bool,
     config: UdpServerConfig,
-    pending: Vec<PendingResponse>,
+    pending: VecDeque<PendingResponse>,
     receive: udp::RecvBatch,
     acks: udp::SendBatch,
     packed: Box<[PackedDatagram]>,
@@ -201,7 +201,7 @@ impl UdpServer {
             allow_loopback_health: venue.health_sources.is_none(),
             engine,
             config,
-            pending: Vec::with_capacity(config.pending_capacity),
+            pending: VecDeque::with_capacity(config.pending_capacity),
             receive: udp::RecvBatch::new(RECEIVE_BUFFER_LEN),
             acks: udp::SendBatch::new(),
             packed: vec![
@@ -606,10 +606,18 @@ impl UdpServer {
         };
         pending.len = wire::encode_response(&frame, &mut pending.bytes)
             .expect("a typed response always fits the protocol maximum");
-        let index = self
+        if self
             .pending
-            .partition_point(|queued| queued.wal_sequence <= wal_sequence);
-        self.pending.insert(index, pending);
+            .back()
+            .is_some_and(|last| last.wal_sequence > wal_sequence)
+        {
+            let index = self
+                .pending
+                .partition_point(|queued| queued.wal_sequence <= wal_sequence);
+            self.pending.insert(index, pending);
+        } else {
+            self.pending.push_back(pending);
+        }
     }
 
     fn flush_committed(&mut self) {
@@ -654,7 +662,7 @@ impl UdpServer {
             }
             // Feed events go out before the acknowledgements, so no venue
             // learns of a committed outcome ahead of the market.
-            for pending in &self.pending[processed..end] {
+            for pending in self.pending.range(processed..end) {
                 if let Some(record) = pending.record.as_ref() {
                     if let Some(publisher) = &mut self.market_data {
                         let _ = publisher.queue_record(pending.wal_sequence, record);

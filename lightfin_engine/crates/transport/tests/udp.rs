@@ -417,7 +417,7 @@ async fn replay_ignores_a_persisted_trade_overwritten_after_failover() {
 }
 
 #[test]
-fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
+fn packed_commands_and_retries_receive_ordered_packed_acks() {
     let dir = tempfile::tempdir().unwrap();
     let config = engine_config(dir.path());
     let wal = Arc::new(
@@ -439,7 +439,7 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
         "127.0.0.1:0",
         engine,
         UdpServerConfig {
-            pending_capacity: 8,
+            pending_capacity: 4,
             receive_batch: 8,
             ..UdpServerConfig::default()
         },
@@ -447,7 +447,7 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     .unwrap();
     server.set_leadership(true, 1, 1, None);
 
-    // Two commands packed back to back, then a trailing fragment that cannot
+    // Three commands packed back to back, then a trailing fragment that cannot
     // be delimited: the complete frames apply, the fragment is malformed.
     let venue = venue();
     let mut datagram = [0; MAX_PACKED_DATAGRAM_LEN];
@@ -458,6 +458,7 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     };
     len += encode_request(&denied, &mut datagram[len..]).unwrap();
     len += encode_request(&resting_sell(2, 2), &mut datagram[len..]).unwrap();
+    len += encode_request(&resting_sell(3, 3), &mut datagram[len..]).unwrap();
     datagram[len..len + 4].copy_from_slice(&64_u32.to_le_bytes());
     venue
         .send_to(&datagram[..len + 4], server.local_addr().unwrap())
@@ -466,8 +467,8 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     while server.poll(1_700_000_000_000).unwrap().received == 0 {
         assert!(Instant::now() < deadline, "server did not ingest commands");
     }
-    assert_eq!(server.engine().applied_through(), 2);
-    assert_eq!(server.counters().commands_submitted, 2);
+    assert_eq!(server.engine().applied_through(), 3);
+    assert_eq!(server.counters().commands_submitted, 3);
     assert_eq!(server.counters().malformed_datagrams, 1);
     assert_eq!(server.counters().unauthorized_requests, 1);
     venue.set_nonblocking(false).unwrap();
@@ -481,10 +482,11 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
         Response::ProtocolError(ProtocolErrorCode::Unauthorized)
     );
 
-    // Both acks release at the same commit and share one datagram.
+    // The first two acks share one datagram, leaving the third queued.
     progress_writer.advance(2);
     let polled = server.poll(1_700_000_000_000).unwrap();
     assert_eq!(polled.sent, 2);
+    assert_eq!(polled.pending, 1);
     let (received, _) = venue.recv_from(&mut bytes).unwrap();
     let sequences: Vec<u64> = frames(&bytes[..received])
         .map(|frame| {
@@ -494,6 +496,45 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
         })
         .collect();
     assert_eq!(sequences, vec![1, 2]);
+
+    // Fill the freed slots so the queue wraps. The retry for command 4
+    // belongs ahead of command 5 despite arriving after it.
+    let mut len = 0;
+    for sequence in [4, 5, 4] {
+        len += encode_request(&resting_sell(sequence, sequence), &mut datagram[len..]).unwrap();
+    }
+    venue
+        .send_to(&datagram[..len], server.local_addr().unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let polled = server.poll(1_700_000_000_000).unwrap();
+        if polled.received != 0 {
+            assert_eq!(polled.pending, 4);
+            assert_eq!(polled.sent, 0);
+            break;
+        }
+        assert!(Instant::now() < deadline, "server did not ingest commands");
+    }
+    assert_eq!(server.counters().duplicate_commands, 1);
+
+    progress_writer.advance(5);
+    let polled = server.poll(1_700_000_000_000).unwrap();
+    assert_eq!(polled.sent, 4);
+    assert_eq!(polled.pending, 0);
+    let (received, _) = venue.recv_from(&mut bytes).unwrap();
+    let responses: Vec<_> = frames(&bytes[..received])
+        .map(|frame| decode_response(frame.unwrap()).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 4);
+    for (response, expected) in responses.iter().zip([3, 4, 4, 5]) {
+        assert_eq!(response.sequence, expected);
+        assert!(matches!(
+            response.message,
+            Response::Committed { wal_sequence, .. } if wal_sequence == expected
+        ));
+    }
+    assert_eq!(responses[1], responses[2]);
 }
 
 fn venue() -> UdpSocket {
