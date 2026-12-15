@@ -38,7 +38,7 @@
 //! Stops cost a dormant-order slab, trigger indexes, and a cascade planner in
 //! the coordinator; GTD costs a durable deadline heap and a distinct
 //! sequenced-expiry transition with its own replay rule. A venue that wants
-//! day orders can have its venues cancel at the close, and a venue that
+//! day orders can have its traders cancel at the close, and a venue that
 //! wants stops can trigger them from a gateway watching the trade feed.
 
 mod config;

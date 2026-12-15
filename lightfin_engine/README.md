@@ -33,9 +33,22 @@ from committed executions.
   Raft log store, the TCP peer plane, the replica driver that turns quorum
   commit into the engine's visibility gate, and the `DriverService` that runs
   it off the matching thread; see `docs/replication.md`.
+- `crates/server` - the `lightfin` binary, which runs the poll loop in
+  standalone or replicated mode, and `lightfin-recovery`, which archives,
+  retains, and reports on committed Raft checkpoints offline; see
+  `docs/cluster-recovery.md`.
+- `crates/admin` - Lightfin Admin, the operations dashboard, operator API,
+  market lifecycle approvals, and recovery workflow; see
+  `docs/admin-dashboard.md`.
 - `crates/loadgen` - `lightfin-loadgen`, a UDP command-plane load generator
   that measures committed throughput and latency; see `docs/ec2-cluster.md`.
+- `generated/lightfin_sbe` - SBE codecs generated from `schema/lightfin.xml`.
 - `config/venue.example.toml` - example venue configuration.
+- `deploy/` - quickstart script, systemd units, and the Ansible playbook for a
+  three-node cluster.
+
+The venue SDK (`../sdk/rust`) and the worked venue example
+(`../venue_rust_example`) are members of this Cargo workspace.
 
 ## Order types
 
@@ -79,10 +92,10 @@ cargo test --workspace
 Benchmarks:
 
 ```sh
-cargo bench -p engine --bench order_hot_path
-cargo bench -p engine --bench book_ops
+cargo bench -p lightfin-engine --bench order_hot_path
+cargo bench -p lightfin-engine --bench book_ops
 cargo bench -p lightfin-protocol --bench codec
-cargo bench -p wal --bench group_commit
+cargo bench -p lightfin-wal --bench group_commit
 cargo bench -p lightfin-consensus --bench raft_quorum
 ```
 
@@ -111,23 +124,17 @@ runs measured the engine wire path.
 | `engine` rest/fill, single-node local commit | ~5.0 ms / 4096 cmds | ~814 K/s |
 | `engine` single-node commit, `barrier` sync (macOS) | ~1.7 ms / 4096 cmds | ~2.4 M/s |
 | `engine` single-node commit, `page-cache` sync | ~1.8 ms / 4096 cmds | ~2.2 M/s |
-| `raft` rest/fill, three-node quorum commit | ~1.66 s / 4096 cmds | ~2.5 K/s |
-| `raft` three-node quorum commit, `page-cache` sync | ~1.28 s / 4096 cmds | ~3.2 K/s |
 
 Wire decoding is below 1% of the full command path, and the matching core is
 roughly 6%. The rest is record encoding, the WAL queue, the ledger, and
 backpressure from group commit's `fsync`. Durability is not awaited per
 command - group commit batches it, and a caller awaits its own record before
 acking a venue - so these are sustained ingest numbers, not per-command fsync
-latency. The two committed rows use the same alternating rest/fill workload,
-4096-command samples, 256-command ingress batches, and real `fsync`. Neither
-row stalls ingress on an earlier batch's durability: the single-node row
-keeps a bounded window of ingress batches in flight - as production does -
-and completes once every record is locally fsynced. The Raft row runs a real
-three-node cluster with localhost TCP, a separate WAL directory for every
-replica, follower apply, and completion at the leader's quorum commit
-watermark. Election, initial funding, and shutdown are excluded. Neither row
-includes UDP order ingress or acknowledgement transmission.
+latency. The committed rows use the same alternating rest/fill workload, 4096-command
+samples, 256-command ingress batches, and real `fsync`. They keep a bounded
+window of ingress batches in flight - as production does - and complete once
+every record is locally fsynced. They do not include UDP order ingress or
+acknowledgement transmission.
 
 On this machine, waiting for local durability reduces the comparable rate
 from roughly 2.8 M ingest/s to ~814 K committed/s (~3.5x). The bound is the
@@ -139,22 +146,17 @@ cheaper, so this is a conservative floor. The sync-level rows prove the
 point from the other side: weakening the boundary (`--sync-level barrier`
 or `page-cache`, see the durability model below) returns single-node
 committed throughput to the ingest ceiling (~2.2-2.4 M/s) - the boundary
-was the entire gap. Adding three-node Raft reduces committed throughput by
-a further ~300x, to roughly 2.5 K/s, and the page-cache row shows why sync
-levels cannot rescue it: removing every follower fsync recovers only ~1.3x,
-so with a pipelined single-node baseline, consensus batching - not
-persistence - is now essentially the entire gap from ingest to quorum
-commit.
+was the entire gap.
 
-The Raft number is a local comparison and regression baseline, not a
-production capacity claim. Loopback removes LAN latency, while all three
-replicas sharing one CPU package and physical SSD adds contention that three
-hosts would not have. It nevertheless changes the practical conclusion for a
-1M TPS target: the single-writer committed path is within reach of budget
-even under macOS's slow `F_FULLFSYNC`, but the current replicated path is
-not. Consensus persistence and batching must be measured and optimized
-before making a replicated throughput claim; matching itself is not the
-binding constraint.
+### Three-node quorum commit
+
+The replicated path once committed only ~2.5 K/s on this laptop, because
+raft-rs shipped one entry per append message and the consensus driver
+shared the matching thread. Both are fixed; the diagnosis and the fixes are
+in `docs/replication-throughput.md`. On three EC2 `c6id.2xlarge` voters
+with UDP ingress, both feeds, and 1,024 commands in flight, the cluster
+commits ~535 K/s at `data` sync and ~790 K/s at `page-cache`.
+[EC2 measurements](docs/performance-experiments.md#host-tuning-with-both-feeds-enabled)
 
 ### Single-writer sweep latency
 
@@ -248,11 +250,14 @@ transitions, checkpoint equivalence, restart and retry, and torn-tail repair.
 
 ## Trade-offs taken
 
-- **Single instance.** One process is the whole venue.
+- **Single writer.** One leader process matches every market. Followers
+  apply the same records as warm standbys, but they do not share the
+  matching load.
 - **Blast radius.** A crash or a pathological book stalls every market and
-  account at once.
-- **No warm standby.** Replication is not implemented yet; the plan is
-  `docs/replication.md`.
+  account at once until the leader recovers or a follower takes over.
+- **Three voters.** The cluster tolerates one voter failure. Losing two
+  voters, or the availability zone that hosts them, requires the restore
+  procedure in `docs/cluster-recovery.md`.
 - **No public network API.** The partner-facing REST/WebSocket/FIX gateway owns
   authentication, entitlement checks, and rate limits. It sends trusted,
   sequenced binary commands to Lightfin over the narrow protocol documented in

@@ -1,6 +1,15 @@
 # Restoring throughput to the replicated path (Option A)
 
-Status: in progress. This is the plan of attack for closing the gap between
+Status: the target is met. Three EC2 voters commit ~535 K/s at `data` sync
+and ~790 K/s at `page-cache` with both feeds enabled
+([measurements](performance-experiments.md#host-tuning-with-both-feeds-enabled)).
+The transport bake-off kept TCP: Aeron and Quinn did not beat it on the
+durable workload
+([Aeron](performance-experiments.md#tcp-versus-aeron-raft-transport),
+[Quinn](performance-experiments.md#tcp-versus-quinn-raft-transport)).
+The rest of this document is the record of how the gap was closed.
+
+This was the plan of attack for closing the gap between
 single-node committed throughput and three-node quorum-committed throughput,
 **without changing the safety model** (RPO = 0 under the failure model in
 `replication.md`). It does not drop consensus and it does not adopt the
@@ -25,7 +34,12 @@ scope here.
     (12/12). Run the heavy timing suites in release (or with bounded
     `--test-threads`); the one clearly-tight deadline (a 2 s ENOSPC bound) was
     widened to `DRIVE_TIMEOUT`.
-- **Next:** transport bake-off, on a real multi-host LAN (A3).
+- **A3 (transport bake-off) — done.** TCP, Aeron, and Quinn ran on three EC2
+  hosts with the same Raft framing and WAL. TCP stays the default.
+- **A4 (durability default) — decided.** The server default stays `data`;
+  `page-cache` remains an explicit operator choice.
+- **A5 (refresh the numbers) — done.** The root `README.md` and
+  `performance-experiments.md` carry the EC2 results.
 
 ## The diagnosis
 
