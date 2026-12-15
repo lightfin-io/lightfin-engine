@@ -300,7 +300,8 @@ impl ReplicaDriver {
 
         let listener = TcpListener::bind(config.listen).await?;
         let (inbox_tx, inbox_rx) = mpsc::channel(4096);
-        let mut tasks = vec![peer::spawn_acceptor(listener, inbox_tx)];
+        let known_peers = config.peers.iter().map(|peer| peer.id).collect();
+        let mut tasks = vec![peer::spawn_acceptor(listener, known_peers, inbox_tx)];
         let mut peers = HashMap::new();
         for peer in &config.peers {
             let (outbound_tx, outbound_rx) = mpsc::channel(config.outbound_queue.max(1));

@@ -11,6 +11,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message as _;
@@ -42,9 +43,15 @@ fn handshake(node_id: u64) -> [u8; HANDSHAKE_BYTES] {
     bytes
 }
 
-/// Accepts peer connections and fans their frames into the driver's inbox.
+/// Accepts connections from `known_peers` and fans their frames into the
+/// driver's inbox.
+///
+/// This only guards against misconfiguration, such as a voter from another
+/// cluster dialing this one. The handshake is not authenticated, so the
+/// replication port must stay on a network that only the voters can reach.
 pub(crate) fn spawn_acceptor(
     listener: TcpListener,
+    known_peers: Arc<[u64]>,
     inbox: mpsc::Sender<Message>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -57,8 +64,9 @@ pub(crate) fn spawn_acceptor(
                 }
             };
             let inbox = inbox.clone();
+            let known_peers = known_peers.clone();
             tokio::spawn(async move {
-                if let Err(error) = read_peer(stream, inbox).await {
+                if let Err(error) = read_peer(stream, &known_peers, inbox).await {
                     tracing::debug!(%remote, %error, "replication peer read loop ended");
                 }
             });
@@ -66,7 +74,11 @@ pub(crate) fn spawn_acceptor(
     })
 }
 
-async fn read_peer(stream: TcpStream, inbox: mpsc::Sender<Message>) -> io::Result<()> {
+async fn read_peer(
+    stream: TcpStream,
+    known_peers: &[u64],
+    inbox: mpsc::Sender<Message>,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let mut stream = BufReader::with_capacity(READ_BUFFER_BYTES, stream);
     let mut header = [0u8; HANDSHAKE_BYTES];
@@ -78,6 +90,12 @@ async fn read_peer(stream: TcpStream, inbox: mpsc::Sender<Message>) -> io::Resul
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "bad replication handshake",
+        ));
+    }
+    if !known_peers.contains(&peer_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("replication handshake from unconfigured node {peer_id}"),
         ));
     }
     tracing::debug!(peer_id, "replication peer connected");
@@ -97,6 +115,12 @@ async fn read_peer(stream: TcpStream, inbox: mpsc::Sender<Message>) -> io::Resul
         stream.read_exact(&mut frame).await?;
         let message = Message::decode(frame.as_slice())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if message.from != peer_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("node {peer_id} sent a message from node {}", message.from),
+            ));
+        }
         // Bounded inbox: a slow driver backpressures this peer's reads
         // rather than growing memory.
         if inbox.send(message).await.is_err() {
@@ -171,5 +195,44 @@ async fn write_peer(
         if stream.write_all(&buffer).await.is_err() {
             return Some(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn send(address: SocketAddr, handshake_id: u64, from: u64) {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let message = Message {
+            from,
+            to: 1,
+            ..Default::default()
+        };
+        let mut bytes = handshake(handshake_id).to_vec();
+        bytes.extend_from_slice(&(message.encoded_len() as u32).to_le_bytes());
+        message.encode(&mut bytes).unwrap();
+        stream.write_all(&bytes).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_configured_peers_reach_the_inbox_under_their_own_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (inbox, mut received) = mpsc::channel(8);
+        let acceptor = spawn_acceptor(listener, Arc::from([2, 3]), inbox);
+
+        send(address, 9, 9).await;
+        send(address, 2, 3).await;
+        send(address, 3, 3).await;
+
+        let message = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.from, 3);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(received.try_recv().is_err());
+        acceptor.abort();
     }
 }
