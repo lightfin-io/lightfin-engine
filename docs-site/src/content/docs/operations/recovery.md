@@ -104,7 +104,7 @@ lightfin-recovery copy --source /mnt/lightfin-vault/archive-20261212 \
 
 ## Preserve a replay point
 
-On a feed gap or epoch change, stop applying live packets, discard any buffered partial record, and recover over your venue's reliable replay connection from the last fully applied WAL sequence. Apply complete records and save the cursor in the same venue transaction. Rejoin live delivery after catching up to the recovered cursor. [Feed replay procedure](../../concepts/venue-integration/#replay-account-effects-in-order)
+On a feed gap or epoch change, buffer live packets and discard any partial WAL record. Replay from the last fully applied WAL sequence using a leader or follower's TCP recovery endpoint. Apply complete records and save the cursor in the same venue transaction. Replay through the entire first buffered live record, then skip buffered events already covered by the cursor and resume live delivery. [TCP recovery protocol](../../reference/protocol/#recover-feeds-over-tcp)
 
 If the cursor has expired, rebuild the public book from an L3 snapshot at a known committed WAL sequence, then replay newer records. For private account recovery, use a reconciled venue checkpoint and retained executions to cover the missing interval. An open-order snapshot cannot reconstruct intervening fills.
 
