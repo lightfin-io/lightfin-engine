@@ -14,6 +14,8 @@ Lightfin's trusted gateway protocol uses FIX Simple Binary Encoding (SBE) over U
 
 The top-level string `venue_id` in the TOML identifies the durable engine history. The numeric gateway ID identifies a command stream within that history. Health requests are unsequenced.
 
+For cancels and amendments, send the original order's market ID and order sequence in the same gateway stream. A market mismatch commits an `OrderNotFound` rejection and consumes the command sequence.
+
 ## Decode a datagram
 
 All fields are little-endian. A UDP datagram can pack several complete frames up to **1,400 bytes**. Advance by the declared length of each frame and validate frame boundaries, schema and version, template, exact block length, and field values before processing. A frame cannot span datagrams.
@@ -24,7 +26,7 @@ All fields are little-endian. A UDP datagram can pack several complete frames up
 | 4 | 2 | SBE fixed block length |
 | 6 | 2 | Template ID |
 | 8 | 2 | Schema ID (`77`) |
-| 10 | 2 | Schema version (`3`) |
+| 10 | 2 | Schema version (`4`) |
 | 12 | Block length | Message body |
 
 Prices and quantities are unsigned integers scaled by `100,000,000`. See the [schema](../../reference-schema.xml) for message bodies, and the [framing specification](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md#framing) for packing and validation rules.

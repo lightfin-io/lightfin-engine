@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::{
-    AccountId, Engine, EngineConfig, GatewayConfig, GatewayPermission, ReplicatedLog,
+    AccountId, Engine, EngineConfig, GatewayConfig, GatewayPermission, MarketId, ReplicatedLog,
     ReplicationProgress, VenueConfig, VenueId, WalTuning,
 };
 use lightfin_protocol::{
@@ -583,6 +583,96 @@ fn resting_sell(sequence: u64, order_sequence: u64) -> Frame<Request> {
 }
 
 #[test]
+fn cancel_and_amend_on_the_wrong_market_commit_replayable_rejections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = engine_config(dir.path());
+    let mut other_market = config.venue.markets[0].clone();
+    other_market.id = MarketId(2);
+    other_market.symbol = "ETH-USD".into();
+    config.venue.markets.push(other_market);
+    let bind = || {
+        UdpServer::bind(
+            "127.0.0.1:0",
+            Engine::open(config.clone()).unwrap(),
+            UdpServerConfig::default(),
+        )
+        .unwrap()
+    };
+    let mut server = bind();
+    let sender = venue();
+    exchange(&mut server, &sender, resting_sell(1, 10));
+    let before = server.engine().account_snapshot(AccountId(44)).unwrap();
+
+    let cancel = lightfin_protocol::CancelOrder {
+        order_sequence: 10,
+        account_id: 44,
+        market_id: 2,
+    };
+    let wrong_market = [
+        Frame {
+            venue_id: 7,
+            sequence: 2,
+            message: Request::Cancel(cancel),
+        },
+        Frame {
+            venue_id: 7,
+            sequence: 3,
+            message: Request::Amend(lightfin_protocol::AmendOrder {
+                order_sequence: 10,
+                account_id: 44,
+                market_id: 2,
+                price: 99 * engine::SCALE,
+                quantity: engine::SCALE,
+                post_only: false,
+                self_trade_prevention: false,
+            }),
+        },
+    ];
+    let receipts = wrong_market.map(|request| exchange(&mut server, &sender, request));
+    for (receipt, wal_sequence) in receipts.iter().zip(before.wal_sequence + 1..) {
+        assert_eq!(
+            receipt.message,
+            Response::Committed {
+                wal_sequence,
+                outcome: Outcome::Rejected {
+                    reason: lightfin_protocol::RejectionCode::OrderNotFound,
+                    detail: 0,
+                },
+            }
+        );
+    }
+
+    drop(server);
+    let mut server = bind();
+    assert_eq!(
+        wrong_market.map(|request| exchange(&mut server, &sender, request)),
+        receipts
+    );
+    let after = server.engine().account_snapshot(AccountId(44)).unwrap();
+    assert_eq!(after.open_orders, before.open_orders);
+    assert_eq!(after.wal_sequence, before.wal_sequence + 2);
+
+    let correct_market = Frame {
+        venue_id: 7,
+        sequence: 4,
+        message: Request::Cancel(lightfin_protocol::CancelOrder {
+            market_id: 1,
+            ..cancel
+        }),
+    };
+    assert_eq!(
+        exchange(&mut server, &sender, correct_market).message,
+        Response::Committed {
+            wal_sequence: after.wal_sequence + 1,
+            outcome: Outcome::Cancelled {
+                order_sequence: 10,
+                cancelled_quantity: engine::SCALE,
+            },
+        }
+    );
+}
+
+#[test]
 fn crossing_amendment_has_one_receipt_and_matching_live_and_replayed_effects() {
     let dir = tempfile::tempdir().unwrap();
     let sender = venue();
@@ -624,6 +714,7 @@ fn crossing_amendment_has_one_receipt_and_matching_live_and_replayed_effects() {
         message: Request::Amend(lightfin_protocol::AmendOrder {
             order_sequence: 20,
             account_id: 55,
+            market_id: 1,
             price: 100 * engine::SCALE,
             quantity: 2 * engine::SCALE,
             post_only: false,
@@ -1158,6 +1249,7 @@ async fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() 
             message: Request::Cancel(lightfin_protocol::CancelOrder {
                 order_sequence: 10,
                 account_id: 44,
+                market_id: 1,
             }),
         },
     );
@@ -1289,7 +1381,7 @@ async fn venue_cleared_execution_and_outcomes_survive_replay_and_restart() {
         message: Request::Place(PlaceOrder {
             order_sequence: sequence + 10,
             account_id,
-            market_id: 2,
+            market_id: market.market_id,
             side,
             order_type: OrderType::Limit,
             time_in_force: TimeInForce::GoodTilCancelled,
@@ -1336,6 +1428,7 @@ async fn venue_cleared_execution_and_outcomes_survive_replay_and_restart() {
         message: Request::Cancel(lightfin_protocol::CancelOrder {
             order_sequence: 12,
             account_id,
+            market_id: market.market_id,
         }),
     };
     let wrong_owner = cancel(3, 55);

@@ -33,6 +33,7 @@ fn cancel(order_sequence: u64) -> Request {
     Request::Cancel(CancelOrder {
         order_sequence,
         account_id: 17,
+        market_id: 1,
     })
 }
 

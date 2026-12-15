@@ -76,7 +76,7 @@ All integers are little-endian. UDP and TCP use the same frame layout.
 | 4 | 2 | SBE fixed block length |
 | 6 | 2 | SBE template ID |
 | 8 | 2 | SBE schema ID (77) |
-| 10 | 2 | SBE schema version (3) |
+| 10 | 2 | SBE schema version (4) |
 | 12 | block length | Generated message body |
 
 The four-byte length prefix is Lightfin framing. Pass offset 4 to an SBE message-header accessor and offset 12 to a body accessor. All templates in this revision have fixed blocks. Validate the frame boundary, schema, version, template, exact block length, required enum values and reserved fields before acting on a frame. A place order uses 64 bytes including framing. Price and quantity are unsigned integers scaled by 1e8.
@@ -103,13 +103,21 @@ sequence, and retries within the deduplication window return its original WAL
 position. The same rule applies to GTC, IOC and fill-or-kill orders. These
 budgets apply alongside the market's `max_order_quantity`.
 
+### Targeting an open order
+
+`Cancel` (2) and `Amend` (9) require the original order's `marketId` and
+`orderSequence`. Send a fresh command sequence in the same gateway stream.
+The targeted order must belong to the supplied account. An absent order or
+one on a different market returns `CommittedRejected` with `OrderNotFound`
+(9). This consumes the command sequence and retries return the original
+outcome within the deduplication window.
+
 ### Atomic amendment
 
 `Amend` (9) replaces the price and remaining quantity of an open order in
-an active market. It uses a fresh command sequence and the existing order
-sequence in the same gateway stream. The account must own the order. The
-replacement keeps its order ID, market, and side, and is a GTC limit order
-with the request's post-only and self-trade prevention flags.
+an active market. The replacement keeps its order ID, market, and side.
+It is a GTC limit order with the request's post-only and self-trade prevention
+flags.
 
 `quantity` is the desired working quantity at sequencing time, before any
 replacement fills. It excludes prior fills. Same-price reductions and
@@ -125,8 +133,6 @@ sequencing, the quantity filled by the replacement, the actual resting
 quantity, and whether priority was retained. A zero resting quantity means
 the replacement filled completely. Retrying the same command returns its
 original committed outcome and WAL sequence within the deduplication window.
-Update all voters and feed consumers to builds that support these templates
-before submitting the first amendment.
 
 ### Packing
 

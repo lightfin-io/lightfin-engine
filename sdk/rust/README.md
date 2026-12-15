@@ -65,6 +65,8 @@ fn submit(
 In a long-lived gateway, open the client and outbox once and reuse them.
 A batch supports up to 1,024 contiguous commands for one venue ID, including
 placement, cancellation, amendment, listing, and market status changes.
+Set `market_id` on cancellations and amendments from the original order's
+market. A mismatch returns a committed `OrderNotFound` rejection.
 Configure the venue ID, source IPs, and permissions on each engine node. Use
 `Client::health` for the unsequenced health probe. [Gateway permissions](../../lightfin_engine/docs/protocol.md#gateway-permissions)
 

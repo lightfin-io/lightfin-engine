@@ -545,6 +545,7 @@ async fn derivative_flows_preserve_receipts_and_recover_complete_records() {
             Request::Cancel(CancelOrder {
                 order_sequence: remaining.order_sequence,
                 account_id: remaining.account_id,
+                market_id: remaining.market_id,
             }),
             Outcome::Cancelled {
                 order_sequence: remaining.order_sequence,

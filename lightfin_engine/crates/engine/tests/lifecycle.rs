@@ -59,6 +59,7 @@ async fn amendment_fifo_and_receipts_survive_wal_replay_and_checkpoint() {
             cmd_id: cmd(1, sequence),
             order_id: order(1, 1),
             account: SELLER,
+            market_id: MARKET,
             price: price(new_price),
             quantity: qty(quantity),
             post_only: false,
@@ -151,6 +152,7 @@ async fn amendment_rejections_leave_both_sides_unchanged() {
         cmd_id: cmd(1, 3),
         order_id: order(1, 1),
         account: SELLER,
+        market_id: MARKET,
         price: price(101),
         quantity: qty(3),
         post_only: false,
@@ -532,6 +534,7 @@ async fn cancelling_removes_the_order_and_reports_cancelled_quantity() {
             cmd_id: cmd(1, 2),
             order_id: order(1, 1),
             account: SELLER,
+            market_id: MARKET,
         }))
         .await
         .unwrap();
@@ -569,6 +572,7 @@ async fn cancelling_someone_elses_order_is_refused_without_touching_it() {
             cmd_id: cmd(2, 1),
             order_id: order(1, 1),
             account: BUYER,
+            market_id: MARKET,
         }))
         .await
         .unwrap();
@@ -960,6 +964,7 @@ async fn a_live_market_survives_replay_and_checkpoint_while_the_original_book_is
                 cmd_id: cmd(1, 3),
                 order_id: sell.order_id,
                 account: SELLER,
+                market_id: sell.market_id,
             }))
             .await
             .unwrap(),

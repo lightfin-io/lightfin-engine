@@ -193,10 +193,17 @@ fn main() -> anyhow::Result<()> {
 }
 
 enum Workload {
-    Alternating { price: u64, quantity: u64 },
+    Alternating {
+        price: u64,
+        quantity: u64,
+    },
     Deep(Books),
     Status(u16, wire::MarketStatus),
-    Drain { first_order: u64, quantity: u64 },
+    Drain {
+        first_order: u64,
+        market_id: u16,
+        quantity: u64,
+    },
 }
 
 impl Workload {
@@ -214,12 +221,14 @@ impl Workload {
             Self::Status(market_id, status) => return Command::Status(market_id, status),
             Self::Drain {
                 first_order,
+                market_id,
                 quantity,
             } => {
                 return Command::Cancel(
                     wire::CancelOrder {
                         order_sequence: first_order + (sequence - first_seq),
                         account_id: args.maker,
+                        market_id,
                     },
                     quantity,
                 );
@@ -339,6 +348,7 @@ fn pause_and_drain(
     let drain = run(
         &Workload::Drain {
             first_order,
+            market_id,
             quantity,
         },
         first_cancel..retire_sequence,

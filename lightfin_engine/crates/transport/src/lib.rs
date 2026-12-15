@@ -788,11 +788,13 @@ fn to_engine_command(
             cmd_id,
             order_id: OrderId::new(venue, cancel.order_sequence),
             account: AccountId(cancel.account_id),
+            market_id: MarketId(cancel.market_id),
         })),
         wire::Request::Amend(amend) => Ok(Command::Amend(AmendOrder {
             cmd_id,
             order_id: OrderId::new(venue, amend.order_sequence),
             account: AccountId(amend.account_id),
+            market_id: MarketId(amend.market_id),
             price: amend.price,
             quantity: amend.quantity,
             post_only: amend.post_only,

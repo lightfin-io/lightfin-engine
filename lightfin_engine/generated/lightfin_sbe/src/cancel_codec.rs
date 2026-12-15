@@ -7,7 +7,7 @@ pub use crate::SBE_SCHEMA_ID;
 pub use crate::SBE_SCHEMA_VERSION;
 pub use crate::SBE_SEMANTIC_VERSION;
 
-pub const SBE_BLOCK_LENGTH: u16 = 28;
+pub const SBE_BLOCK_LENGTH: u16 = 30;
 pub const SBE_TEMPLATE_ID: u16 = 2;
 
 pub mod encoder {
@@ -129,6 +129,22 @@ pub mod encoder {
             self.get_buf_mut().put_u64_at(offset, value);
             self
         }
+
+        /// primitive field 'marketId'
+        /// - min value: 0
+        /// - max value: 65534
+        /// - null value: 0xffff_u16
+        /// - characterEncoding: null
+        /// - semanticType: null
+        /// - encodedOffset: 28
+        /// - encodedLength: 2
+        /// - version: 0
+        #[inline]
+        pub fn market_id(&mut self, value: u16) -> &mut Self {
+            let offset = self.offset + 28;
+            self.get_buf_mut().put_u16_at(offset, value);
+            self
+        }
     }
 } // end encoder
 
@@ -231,6 +247,12 @@ pub mod decoder {
         #[inline]
         pub fn account_id(&self) -> u64 {
             self.get_buf().get_u64_at(self.offset + 20)
+        }
+
+        /// primitive field - 'REQUIRED'
+        #[inline]
+        pub fn market_id(&self) -> u16 {
+            self.get_buf().get_u16_at(self.offset + 28)
         }
     }
 } // end decoder

@@ -135,6 +135,7 @@ pub fn encode_request(frame: &Frame<Request>, output: &mut [u8]) -> Result<usize
             e.sequence(frame.sequence);
             e.order_sequence(v.order_sequence);
             e.account_id(v.account_id);
+            e.market_id(v.market_id);
         }),
         Request::Amend(v) => encode!(output, amend_codec, AmendEncoder, |e| {
             e.venue_id(frame.venue_id);
@@ -145,6 +146,7 @@ pub fn encode_request(frame: &Frame<Request>, output: &mut [u8]) -> Result<usize
             e.quantity(v.quantity);
             e.post_only((v.post_only as u8).into());
             e.self_trade_prevention((v.self_trade_prevention as u8).into());
+            e.market_id(v.market_id);
         }),
         Request::ListMarket(v) => encode!(output, list_market_codec, ListMarketEncoder, |e| {
             e.venue_id(frame.venue_id);
@@ -201,6 +203,7 @@ pub fn decode_request(input: &[u8]) -> Result<Frame<Request>, CodecError> {
                 message: Request::Cancel(CancelOrder {
                     order_sequence: d.order_sequence(),
                     account_id: d.account_id(),
+                    market_id: d.market_id(),
                 }),
             })
         }
@@ -220,6 +223,7 @@ pub fn decode_request(input: &[u8]) -> Result<Frame<Request>, CodecError> {
                 message: Request::Amend(AmendOrder {
                     order_sequence: d.order_sequence(),
                     account_id: d.account_id(),
+                    market_id: d.market_id(),
                     price: d.price(),
                     quantity: d.quantity(),
                     post_only: boolean(d.post_only())?,

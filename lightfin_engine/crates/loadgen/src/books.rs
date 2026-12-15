@@ -112,6 +112,7 @@ impl Books {
                     wire::CancelOrder {
                         order_sequence,
                         account_id: args.maker,
+                        market_id: market.id.0,
                     },
                     market.min_order_size,
                 )
@@ -195,7 +196,10 @@ mod tests {
         let market_two = first_round + 4;
         let cancel_target =
             |round: u64| match books.command(&args, first_seed, market_two + 12 * round) {
-                Command::Cancel(cancel, _) => cancel.order_sequence,
+                Command::Cancel(cancel, _) => {
+                    assert_eq!(cancel.market_id, books.markets[1].id.0);
+                    cancel.order_sequence
+                }
                 _ => panic!("round did not start with a cancel"),
             };
         assert_eq!(cancel_target(0), 17);

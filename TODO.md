@@ -31,8 +31,7 @@ checks so gateways and operators can use them as one venue.
   independent command sequence and outbox per shard history.
 - Bind each WAL and checkpoint to a shard and history ID. Carry and validate
   those IDs in peer handshakes, commands, replies, feeds, and recovery. Reject
-  misrouted commands before consuming a sequence. Include the market ID in
-  cancels and amendments and verify it against the stored order.
+  misrouted commands before consuming a sequence.
 - Extend deployment tooling to configure multiple quorums with separate storage,
   endpoints, and feed destinations. Validate market assignments before startup.
 - Verify with two quorums that retries survive failover, the healthy shard keeps

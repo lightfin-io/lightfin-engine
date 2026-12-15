@@ -85,6 +85,7 @@ pub struct CancelOrder {
     /// The order id is `(frame.venue_id, order_sequence)`.
     pub order_sequence: u64,
     pub account_id: u64,
+    pub market_id: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +93,7 @@ pub struct AmendOrder {
     /// The order id is (frame.venue_id, order_sequence) and stays the same.
     pub order_sequence: u64,
     pub account_id: u64,
+    pub market_id: u16,
     pub price: u64,
     /// Desired remaining quantity, before any replacement fills.
     pub quantity: u64,
@@ -591,6 +593,16 @@ mod tests {
         round_trip_request(Request::Cancel(CancelOrder {
             order_sequence: 9,
             account_id: 123,
+            market_id: 7,
+        }));
+        round_trip_request(Request::Amend(AmendOrder {
+            order_sequence: 9,
+            account_id: 123,
+            market_id: 7,
+            price: 55_000,
+            quantity: 12,
+            post_only: true,
+            self_trade_prevention: false,
         }));
         round_trip_request(Request::Health);
     }
@@ -750,10 +762,10 @@ mod tests {
         assert_eq!(decode_request(&corrupt), Err(CodecError::WrongSchema(76)));
 
         let mut corrupt = bytes[..len].to_vec();
-        corrupt[10..12].copy_from_slice(&1_u16.to_le_bytes());
+        corrupt[10..12].copy_from_slice(&3_u16.to_le_bytes());
         assert_eq!(
             decode_request(&corrupt),
-            Err(CodecError::UnsupportedVersion(1))
+            Err(CodecError::UnsupportedVersion(3))
         );
 
         let mut corrupt = bytes[..len].to_vec();
@@ -774,6 +786,7 @@ mod tests {
             message: Request::Cancel(CancelOrder {
                 order_sequence: 9,
                 account_id: 4,
+                market_id: 7,
             }),
         };
         let mut datagram = [0; MAX_PACKED_DATAGRAM_LEN];

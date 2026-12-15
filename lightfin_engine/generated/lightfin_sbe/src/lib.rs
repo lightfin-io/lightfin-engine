@@ -54,8 +54,8 @@ pub mod venue_order_cancelled_codec;
 pub mod venue_order_placed_codec;
 
 pub const SBE_SCHEMA_ID: u16 = 77;
-pub const SBE_SCHEMA_VERSION: u16 = 3;
-pub const SBE_SEMANTIC_VERSION: &str = "3.0";
+pub const SBE_SCHEMA_VERSION: u16 = 4;
+pub const SBE_SEMANTIC_VERSION: &str = "4.0";
 
 pub type SbeResult<T> = core::result::Result<T, SbeErr>;
 

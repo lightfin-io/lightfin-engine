@@ -382,6 +382,7 @@ mod tests {
     const COMMANDS: [Request; 1] = [Request::Cancel(CancelOrder {
         order_sequence: 42,
         account_id: 1,
+        market_id: 1,
     })];
 
     fn reply() -> Vec<u8> {

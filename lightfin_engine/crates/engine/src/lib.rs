@@ -129,6 +129,7 @@ pub struct CancelOrder {
     pub cmd_id: CommandId,
     pub order_id: OrderId,
     pub account: AccountId,
+    pub market_id: MarketId,
 }
 
 /// Replace the price and remaining quantity of a resting limit order.
@@ -137,6 +138,7 @@ pub struct AmendOrder {
     pub cmd_id: CommandId,
     pub order_id: OrderId,
     pub account: AccountId,
+    pub market_id: MarketId,
     pub price: Price,
     /// The desired quantity at sequencing time, before any replacement fills.
     pub quantity: Quantity,
@@ -959,6 +961,7 @@ impl Engine {
         let open = self
             .state
             .open_order(&cancel.order_id)
+            .filter(|order| order.market_id == cancel.market_id)
             .ok_or(Rejection::OrderNotFound)?;
         if open.account != cancel.account {
             return Err(Rejection::NotOrderOwner);
@@ -976,6 +979,7 @@ impl Engine {
         let original = *self
             .state
             .open_order(&amend.order_id)
+            .filter(|order| order.market_id == amend.market_id)
             .ok_or(Rejection::OrderNotFound)?;
         if original.account != amend.account || original.order_id.venue != amend.cmd_id.venue {
             return Err(Rejection::NotOrderOwner);
