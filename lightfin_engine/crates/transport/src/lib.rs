@@ -75,6 +75,10 @@ pub struct TransportCounters {
     pub gaps_rejected: u64,
     pub responses_sent: u64,
     pub responses_dropped: u64,
+    /// Sends the kernel refused for a reason other than a full buffer, such
+    /// as an unroutable or broadcast destination. Each is also a dropped
+    /// response.
+    pub send_errors: u64,
     pub pending_full: u64,
 }
 
@@ -321,7 +325,7 @@ impl UdpServer {
     pub fn poll(&mut self, now_millis: u64) -> Result<PollResult, TransportError> {
         let sent_before = self.counters.responses_sent;
         if self.is_leader {
-            self.flush_committed()?;
+            self.flush_committed();
         }
         let mut received = 0;
         let accepting = !self.is_leader || !self.intake_paused;
@@ -338,7 +342,7 @@ impl UdpServer {
                 let mut offset = 0;
                 while let Some((frame, source)) = self.next_frame(index, &mut offset) {
                     match frame {
-                        Ok(frame) => self.handle_frame(frame, source, now_millis)?,
+                        Ok(frame) => self.handle_frame(frame, source, now_millis),
                         // Without a valid frame there is no trustworthy
                         // destination identity or request sequence to
                         // echo. The venue times out and retransmits;
@@ -349,7 +353,7 @@ impl UdpServer {
             }
         }
         if self.is_leader {
-            self.flush_committed()?;
+            self.flush_committed();
         }
         Ok(PollResult {
             received,
@@ -420,7 +424,7 @@ impl UdpServer {
         frame: wire::Frame<wire::Request>,
         source: SocketAddr,
         now_millis: u64,
-    ) -> Result<(), TransportError> {
+    ) {
         if matches!(frame.message, wire::Request::Health) {
             let health = self.engine_health();
             return self.send_immediate(
@@ -509,7 +513,7 @@ impl UdpServer {
         source: SocketAddr,
         frame: wire::Frame<wire::Request>,
         venue: VenueId,
-    ) -> Result<(), TransportError> {
+    ) {
         match self
             .engine
             .state()
@@ -547,7 +551,7 @@ impl UdpServer {
         destination: SocketAddr,
         frame: wire::Frame<wire::Response>,
         record: Option<engine::record::Record>,
-    ) -> Result<(), TransportError> {
+    ) {
         let wire::Response::Committed { wal_sequence, .. } = frame.message else {
             return self.send_immediate(destination, frame);
         };
@@ -564,7 +568,7 @@ impl UdpServer {
             // The durable outcome remains recoverable through an identical
             // venue retry, so dropping this acknowledgement is safe.
             self.counters.responses_dropped += 1;
-            return Ok(());
+            return;
         }
         let mut pending = PendingResponse {
             wal_sequence,
@@ -579,18 +583,13 @@ impl UdpServer {
             .pending
             .partition_point(|queued| queued.wal_sequence <= wal_sequence);
         self.pending.insert(index, pending);
-        Ok(())
     }
 
-    fn flush_committed(&mut self) -> Result<(), TransportError> {
+    fn flush_committed(&mut self) {
         let committed = self.engine.commit_sequence();
         let ready = self
             .pending
             .partition_point(|pending| pending.wal_sequence <= committed);
-        // Entries are removed only after being processed. Returning mid-drain
-        // would silently discard the rest of the drained range, and with it
-        // the feed publication of records that would then never be published.
-        let mut result = Ok(());
         let mut processed = 0;
         while processed < ready {
             // Pack acks into at most one send batch of datagrams. Each
@@ -645,8 +644,10 @@ impl UdpServer {
                 publisher.flush();
             }
             processed = end;
-            // A datagram that failed to send is dropped, not retried; its
-            // outcomes stay recoverable through a venue retry.
+            // A datagram the kernel refuses is dropped, not retried; its
+            // outcomes stay recoverable through a venue retry. The refusal
+            // only concerns that datagram, so one unreachable destination
+            // cannot stall acknowledgements to the others.
             let mut datagrams: [(&[u8], SocketAddr); udp::BATCH] =
                 [(&[], udp::UNSPECIFIED); udp::BATCH];
             let mut sent_through = 0;
@@ -662,27 +663,17 @@ impl UdpServer {
                         }
                         sent_through += sent;
                     }
-                    Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
-                        // This batch's events are published; drop the rest
-                        // of its acks rather than republish them later.
-                        for packed in batch {
-                            self.counters.responses_dropped += packed.frames as u64;
+                    refused => {
+                        if refused.is_err_and(|error| error.kind() != io::ErrorKind::WouldBlock) {
+                            self.counters.send_errors += 1;
                         }
-                        sent_through = open;
-                        result = Err(error.into());
-                    }
-                    _ => {
                         self.counters.responses_dropped += batch[0].frames as u64;
                         sent_through += 1;
                     }
                 }
             }
-            if result.is_err() {
-                break;
-            }
         }
         self.pending.drain(..processed);
-        result
     }
 
     fn publish_record(&mut self, wal_sequence: u64, record: Option<&engine::record::Record>) {
@@ -701,7 +692,7 @@ impl UdpServer {
         destination: SocketAddr,
         request: &wire::Frame<wire::Request>,
         error: wire::ProtocolErrorCode,
-    ) -> Result<(), TransportError> {
+    ) {
         self.send_immediate(
             destination,
             wire::Frame {
@@ -712,21 +703,21 @@ impl UdpServer {
         )
     }
 
-    fn send_immediate(
-        &mut self,
-        destination: SocketAddr,
-        frame: wire::Frame<wire::Response>,
-    ) -> Result<(), TransportError> {
+    /// Sends one response now. A refused send is counted and dropped: the
+    /// destination is the datagram's claimed source, which an unauthenticated
+    /// health request controls, so its failure must never stop the server.
+    fn send_immediate(&mut self, destination: SocketAddr, frame: wire::Frame<wire::Response>) {
         let len = wire::encode_response(&frame, &mut self.send_buffer)
             .expect("a typed response always fits the protocol maximum");
         match self.socket.send_to(&self.send_buffer[..len], destination) {
             Ok(_) => self.counters.responses_sent += 1,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(error) => {
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    self.counters.send_errors += 1;
+                }
                 self.counters.responses_dropped += 1;
             }
-            Err(error) => return Err(error.into()),
         }
-        Ok(())
     }
 }
 
@@ -920,5 +911,53 @@ fn rejection_code(rejection: Rejection) -> wire::RejectionCode {
         Rejection::InvalidMarketTransition(_) => wire::RejectionCode::InvalidMarketTransition,
         Rejection::MarketHasOpenOrders(_) => wire::RejectionCode::MarketHasOpenOrders,
         Rejection::WouldSelfTrade => wire::RejectionCode::WouldSelfTrade,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::{EngineConfig, VenueConfig};
+
+    #[test]
+    fn an_unsendable_source_is_counted_rather_than_failing_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let venue = VenueConfig::parse(
+            r#"
+venue_id = "send-errors"
+
+[[market]]
+id = 1
+symbol = "BTC-USD"
+tick_size = "0.01"
+lot_size = "0.0001"
+min_order_size = "0.0001"
+max_orders = 8
+max_price_levels = 4
+"#,
+        )
+        .unwrap();
+        let engine = Engine::open(EngineConfig::new(dir.path(), venue)).unwrap();
+        let mut server =
+            UdpServer::bind("127.0.0.1:0", engine, UdpServerConfig::default()).unwrap();
+
+        // Health is answered before any gateway check, so its destination is
+        // whatever source a datagram claims. A loopback socket cannot reach
+        // the broadcast address.
+        let spoofed: SocketAddr = "255.255.255.255:9".parse().unwrap();
+        server.handle_frame(
+            wire::Frame {
+                venue_id: 0,
+                sequence: 0,
+                message: wire::Request::Health,
+            },
+            spoofed,
+            0,
+        );
+
+        let counters = server.counters();
+        assert_eq!(counters.send_errors, 1);
+        assert_eq!(counters.responses_dropped, 1);
+        assert!(server.poll(0).is_ok());
     }
 }

@@ -611,6 +611,7 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
                 unauthorized = counters.unauthorized_requests,
                 sent = counters.responses_sent,
                 dropped = counters.responses_dropped,
+                send_errors = counters.send_errors,
                 pending_full = counters.pending_full,
                 max_pass_micros = std::mem::take(&mut max_pass).as_micros() as u64,
                 "transport stats",
