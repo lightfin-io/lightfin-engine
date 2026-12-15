@@ -96,7 +96,7 @@ test('lists, pauses, resumes, and retires a market after commit', async ({
     await route.fulfill({ status: 202, json: receipt })
   })
 
-  await page.goto('/')
+  await page.goto('/markets')
   const markets = page.getByRole('region', { name: 'Markets', exact: true })
   const row = markets.getByRole('row', { name: /BTC-EUR #42/ })
   const audit = markets.getByRole('table', { name: 'Recent market actions' })
@@ -216,14 +216,14 @@ test('shows market approval progress and hides voting from the requester and pri
     await route.fulfill({ status: 202, json: receipt })
   })
 
-  await page.goto('/?operator=requester')
+  await page.goto('/markets?operator=requester')
   const requester = page.getByRole('row', { name: /List #42/ })
   await expect(requester).toContainText('Awaiting approval')
   await expect(requester.getByRole('button')).toHaveCount(0)
 
   for (const [index, name] of ['alice', 'bob'].entries()) {
     const approver = await context.newPage()
-    await approver.goto(`/?operator=${name}`)
+    await approver.goto(`/markets?operator=${name}`)
     const row = approver.getByRole('row', { name: /List #42/ })
     await expect(row).toContainText('BTC-EUR')
     await row.getByText('View parameters').click()
@@ -265,7 +265,7 @@ test('shows the market catalog with read-only operator permissions', async ({
     }),
   )
   const denied = page.waitForResponse('/api/recovery')
-  await page.goto('/')
+  await page.goto('/markets')
   expect((await denied).status()).toBe(403)
   const markets = page.getByRole('region', { name: 'Markets', exact: true })
   await expect(markets.getByRole('row', { name: /BTC-EUR #42/ })).toContainText(
@@ -331,7 +331,7 @@ test('retries a recovery launch and follows approval through completion', async 
       await route.fulfill({ status: 202, json: job })
     }
   })
-  await page.goto('/')
+  await page.goto('/recovery')
   const recovery = page.getByRole('region', { name: 'Recovery', exact: true })
   const select = recovery.getByLabel('Recovery plan')
   const launch = recovery.getByRole('button', { name: 'Launch recovery' })
@@ -385,7 +385,7 @@ test('retries a recovery launch and follows approval through completion', async 
     })
     await route.fulfill({ status: 202, json: job })
   })
-  await approver.goto('/')
+  await approver.goto('/recovery')
   const [launchApproval] = await Promise.all([
     approver.waitForRequest(launchApprovalPath),
     approver.getByRole('button', { name: launchApprovalName }).click(),
@@ -482,7 +482,7 @@ test('offers surviving cluster reconciliation and keeps a mismatch visible', asy
     job.id = route.request().headers()['idempotency-key']
     await route.fulfill({ status: 202, json: job })
   })
-  await page.goto('/')
+  await page.goto('/recovery')
   const recovery = page.getByRole('region', { name: 'Recovery', exact: true })
   await recovery.getByLabel('Recovery plan').selectOption(plan)
   await recovery.getByRole('button', { name: 'Pause and reconcile' }).click()
@@ -556,7 +556,7 @@ test('resubmits only the next gateway command from the recovery queue', async ({
     return route.fulfill({ status: 202, json: {} })
   })
 
-  await page.goto('/')
+  await page.goto('/recovery')
   const queue = page.getByRole('region', { name: 'Recovery', exact: true })
   await expect(queue.getByText('Missing order 5')).toBeVisible()
   const resubmit = queue.getByRole('button', { name: 'Resubmit', exact: true })

@@ -1,13 +1,14 @@
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
 
-import { Invitations } from './components/Invitations'
+import { CopyButton } from '../../components/CopyButton'
 import {
   type Purpose,
   finishSignIn,
   newCredentials,
   signOut,
   supportsKeyAuth,
-} from './keyAuth'
+} from '../../keyAuth'
+import { AppShell } from '../shell/AppShell'
 
 type Session = {
   enabled: boolean
@@ -25,7 +26,7 @@ const labels = {
   recover: 'Recover account',
 } as const
 
-export function AccountGate({ children }: { children: React.ReactNode }) {
+export function AccountGate() {
   const [session, setSession] = useState<Session>()
   const [message, setMessage] = useState('')
   const refresh = useCallback(async () => {
@@ -52,37 +53,24 @@ export function AccountGate({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(timer)
   }, [refresh, session?.account])
 
-  if (session && !session.enabled) return children
+  if (session && !session.enabled) return <AppShell notice={message} />
   if (session?.account)
     return (
-      <>
-        <div className="mx-auto flex max-w-312 items-center justify-end gap-3 px-5 pt-4 text-sm">
-          <span className="text-muted">{session.account}</span>
-          <button
-            className={button}
-            onClick={async () => {
-              try {
-                await signOut()
-                await refresh()
-              } catch {
-                setMessage('Could not sign out. Try again.')
-              }
-            }}
-          >
-            Sign out
-          </button>
-        </div>
-        {message && (
-          <p role="alert" className="text-center text-warning">
-            {message}
-          </p>
-        )}
-        {children}
-        <Invitations account={session.account} />
-      </>
+      <AppShell
+        account={session.account}
+        notice={message}
+        onSignOut={async () => {
+          try {
+            await signOut()
+            await refresh()
+          } catch {
+            setMessage('Could not sign out. Try again.')
+          }
+        }}
+      />
     )
   return (
-    <main className="mx-auto max-w-xl px-5 py-12">
+    <main className="mx-auto max-w-2xl px-5 py-12">
       <h1 className="mb-6 text-3xl font-bold">Lightfin Admin</h1>
       {session ? (
         <SignIn
@@ -188,15 +176,37 @@ function SignIn({
     }
   }
 
+  const step = !created ? 0 : confirming ? 2 : 1
+  const purposeHelp = {
+    sign_in:
+      'Enter the account ID and the 24-word phrase from enrollment. A session lasts eight hours and ends if the admin server restarts.',
+    setup:
+      'This creates the first invitation administrator. Market and recovery roles still come from the operator lists in admin.json.',
+    enroll:
+      'Use the account ID and the invitation code an administrator shared with you. You will then save a phrase that stays in your password manager.',
+    recover:
+      'Any one recovery code signs you in and replaces the phrase and the other codes. Save the new set before continuing. The previous session ends.',
+  } as const
+
   return (
     <section className="space-y-5 rounded-md border border-line bg-panel p-5">
       {purpose === 'setup' ? (
         <div>
           <h2 className="font-semibold">Create the first administrator</h2>
-          <p className="mt-2 text-sm text-muted">
-            On the admin server, read <code>setup-code</code> in the configured
-            admin state directory. Choose the account ID you’ll use to sign in.
-          </p>
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm text-muted">
+            <li>
+              On the admin host, read <code>setup-code</code> in the admin state
+              directory. Share it only with the person enrolling.
+            </li>
+            <li>
+              Choose the account ID exactly as it will appear in the market and
+              recovery operator lists.
+            </li>
+            <li>
+              Generate credentials in this browser, store them, and confirm two
+              words to sign in.
+            </li>
+          </ol>
         </div>
       ) : (
         <nav aria-label="Account" className="flex flex-wrap gap-2">
@@ -214,6 +224,31 @@ function SignIn({
           ))}
         </nav>
       )}
+      <p className="text-sm text-muted">{purposeHelp[purpose]}</p>
+      {purpose !== 'sign_in' && (
+        <ol
+          aria-label="Enrollment progress"
+          className="flex flex-wrap gap-3 text-sm"
+        >
+          {['Account', 'Save credentials', 'Confirm phrase'].map(
+            (label, index) => (
+              <li
+                key={label}
+                aria-current={index === step ? 'step' : undefined}
+                className={
+                  index === step
+                    ? 'font-semibold'
+                    : index < step
+                      ? 'text-positive'
+                      : 'text-muted'
+                }
+              >
+                {index + 1}. {label}
+              </li>
+            ),
+          )}
+        </ol>
+      )}
       {setupRequired && !created && (
         <button
           type="button"
@@ -229,7 +264,8 @@ function SignIn({
       {!supported && (
         <p role="alert" className="text-warning">
           Key sign-in requires HTTPS and a browser with ML-DSA Web Crypto
-          support.
+          support. Open this dashboard on its configured HTTPS origin in a
+          current Chromium browser.
         </p>
       )}
       <form className="grid gap-4" onSubmit={submit} autoComplete="off">
@@ -245,6 +281,7 @@ function SignIn({
                 onChange={event => setAccount(event.target.value)}
                 spellCheck={false}
                 autoCapitalize="none"
+                autoComplete="off"
               />
             </label>
             <label className="grid gap-1 text-sm text-muted">
@@ -256,10 +293,16 @@ function SignIn({
                 required
                 spellCheck={false}
                 autoCapitalize="none"
+                autoComplete="off"
                 onChange={event => setCredential(event.target.value)}
               />
             </label>
           </>
+        )}
+        {created && (
+          <p className="text-sm">
+            Account ID <span className="font-mono">{account.trim()}</span>
+          </p>
         )}
         {created && !confirming && (
           <div className="grid gap-4">
@@ -267,7 +310,8 @@ function SignIn({
               <h2 className="font-semibold">Save your sign-in phrase</h2>
               <p className="my-2 text-sm text-muted">
                 Save these 24 words in order in your password manager. You will
-                use them to sign in.
+                enter the full phrase to sign in later. Lightfin cannot show
+                them again.
               </p>
               <ol
                 aria-label="Sign-in phrase"
@@ -277,9 +321,21 @@ function SignIn({
                   <li key={index}>{word}</li>
                 ))}
               </ol>
+              <div className="mt-3">
+                <CopyButton
+                  text={created.words.join(' ')}
+                  label="Copy phrase"
+                />
+              </div>
             </div>
             <div className="grid gap-2">
-              <h2 className="font-semibold">Save your recovery codes</h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-semibold">Save your recovery codes</h2>
+                <CopyButton
+                  text={created.recovery.join('\n')}
+                  label="Copy recovery codes"
+                />
+              </div>
               {created.recovery.map((code, index) => (
                 <label key={index} className="grid gap-1 text-sm text-muted">
                   Recovery code {index + 1}
@@ -293,8 +349,8 @@ function SignIn({
               ))}
             </div>
             <p id="recovery-code-help" className="text-sm text-muted">
-              Save these separately from your sign-in phrase. Any one code can
-              recover your account and replace the whole set.
+              Store these separately from the phrase. Any one code recovers the
+              account and replaces the whole set.
             </p>
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" required />I saved the sign-in phrase and
@@ -304,15 +360,24 @@ function SignIn({
         )}
         {created && confirming && (
           <div className="grid gap-3">
-            <h2 className="font-semibold">Check your saved phrase</h2>
+            <div>
+              <h2 className="font-semibold">Check your saved phrase</h2>
+              <p className="mt-1 text-sm text-muted">
+                Type the two numbered words from the phrase you just saved. This
+                checks the copy before the account is created.
+              </p>
+            </div>
             {positions.map(position => (
               <label key={position} className="grid gap-1 text-sm text-muted">
                 Word {position + 1}
                 <input
                   className={input}
                   name={`word-${position}`}
-                  type="password"
+                  type="text"
                   required
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoComplete="off"
                 />
               </label>
             ))}
@@ -330,7 +395,7 @@ function SignIn({
             {message}
           </p>
         )}
-        {purpose === 'setup' && created && message && (
+        {created && !sending && (
           <button
             type="button"
             className={`${button} justify-self-start`}

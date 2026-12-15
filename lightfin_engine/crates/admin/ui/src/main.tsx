@@ -1,10 +1,12 @@
-import { createRoot } from "react-dom/client";
-import { AccountGate } from "./AccountGate";
-import { Dashboard } from "./Dashboard";
-import "./style.css";
+import { createRoot } from 'react-dom/client'
+import { Router } from 'wouter'
 
-createRoot(document.getElementById("root")!).render(
-  <AccountGate>
-    <Dashboard />
-  </AccountGate>,
-);
+import { AccountGate } from './modules/account/AccountGate'
+
+import './style.css'
+
+createRoot(document.getElementById('root')!).render(
+  <Router>
+    <AccountGate />
+  </Router>,
+)

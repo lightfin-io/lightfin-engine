@@ -1,4 +1,4 @@
-@import "tailwindcss";
+@import 'tailwindcss';
 
 @theme {
   --font-sans: Inter, system-ui, sans-serif;
@@ -20,4 +20,13 @@
 *::before,
 *::after {
   box-sizing: border-box;
+}
+
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--color-positive);
+  outline-offset: 2px;
 }

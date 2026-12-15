@@ -1,6 +1,7 @@
 import { useState } from 'react'
 
-import { formatCount } from '../utils/format'
+import { Button } from '../../components/Button'
+import { formatCount } from '../../utils/format'
 
 type Mismatch = {
   id: string
@@ -45,13 +46,11 @@ export function CommandReconciliation({
   job,
   canAct,
   disabled,
-  button,
   refresh,
 }: {
   job: CommandReviewJob
   canAct: boolean
   disabled: boolean
-  button: string
   refresh: () => Promise<void>
 }) {
   const [selected, setSelected] = useState<{
@@ -111,7 +110,15 @@ export function CommandReconciliation({
 
   return (
     <section className="space-y-3 border-t border-line pt-3">
-      <h4 className="font-medium">Reconcile venue records</h4>
+      <div>
+        <h4 className="font-medium">Reconcile venue records</h4>
+        <p className="mt-1 text-sm text-muted">
+          Each row is a difference between the venue and the recovered history.
+          Resubmit is offered only for the next expected sequence on that
+          gateway. Resolve other gaps in the venue, then recheck. Ingress stays
+          closed through this review.
+        </p>
+      </div>
       {working && (
         <p role="status" className="text-sm text-muted">
           Checking the venue records and recovered history…
@@ -155,16 +162,30 @@ export function CommandReconciliation({
               {maySubmit &&
                 !retry &&
                 row.command &&
+                row.command.sequence !== row.command.next_expected_sequence && (
+                  <p className="text-muted">
+                    This is not the gateway’s next sequence, so it cannot be
+                    resubmitted here.
+                  </p>
+                )}
+              {maySubmit && !retry && !row.command && (
+                <p className="text-muted">
+                  No saved command is attached. Resolve this row in the venue,
+                  then recheck.
+                </p>
+              )}
+              {maySubmit &&
+                !retry &&
+                row.command &&
                 row.command.sequence === row.command.next_expected_sequence && (
-                  <button
-                    className={button}
+                  <Button
                     disabled={blocked}
                     onClick={() =>
                       setSelected({ row, revision: review.revision })
                     }
                   >
                     Resubmit
-                  </button>
+                  </Button>
                 )}
               {maySubmit && confirmation?.row.id === row.id && row.command && (
                 <div className="flex flex-wrap items-center gap-2">
@@ -174,8 +195,7 @@ export function CommandReconciliation({
                     {formatCount(row.command.sequence)}? Replaying it can
                     produce a different fill.
                   </p>
-                  <button
-                    className={button}
+                  <Button
                     disabled={blocked}
                     onClick={() =>
                       void submit({
@@ -186,13 +206,8 @@ export function CommandReconciliation({
                     }
                   >
                     Confirm resubmission
-                  </button>
-                  <button
-                    className={button}
-                    onClick={() => setSelected(undefined)}
-                  >
-                    Cancel
-                  </button>
+                  </Button>
+                  <Button onClick={() => setSelected(undefined)}>Cancel</Button>
                 </div>
               )}
             </li>
@@ -215,17 +230,15 @@ export function CommandReconciliation({
         </p>
       )}
       {canAct && pending && (
-        <button
-          className={button}
+        <Button
           disabled={disabled || sending}
           onClick={() => void submit(pending.body)}
         >
           Retry request
-        </button>
+        </Button>
       )}
       {maySubmit && !pending && (
-        <button
-          className={button}
+        <Button
           disabled={blocked}
           onClick={() =>
             void submit(
@@ -236,7 +249,7 @@ export function CommandReconciliation({
           }
         >
           {retry ? 'Retry reconciliation action' : 'Recheck venue records'}
-        </button>
+        </Button>
       )}
     </section>
   )
