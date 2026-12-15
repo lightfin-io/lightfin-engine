@@ -9,15 +9,14 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use consensus::{DriverConfig, DriverService, Peer, WalStorage};
 use engine::{
     AccountId, Command, CommandId, Engine, EngineConfig, MarketId, OrderId, OrderType, PlaceOrder,
-    Proposal, ReplicatedLog, SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
+    Proposal, ReplicatedLog, ReplicationProgress, SCALE, Side, TimeInForce, VenueConfig, VenueId,
+    WalTuning,
 };
 
 const MARKET: MarketId = MarketId(1);
@@ -120,8 +119,7 @@ struct ServiceNode {
     dir: PathBuf,
     service: DriverService,
     storage: WalStorage,
-    committed: Arc<AtomicU64>,
-    failed: Arc<AtomicU64>,
+    progress: ReplicationProgress,
     proposal_tx: SyncSender<Proposal>,
     engine: Option<Engine>,
     snapshot_gen: u64,
@@ -136,8 +134,7 @@ impl ServiceNode {
             .recovered_hard_state()
             .commit
             .min(storage.last_log_index());
-        let committed = Arc::new(AtomicU64::new(0));
-        let failed = Arc::new(AtomicU64::new(0));
+        let (progress, progress_writer) = ReplicationProgress::channel();
         let (proposal_tx, proposal_rx) = sync_channel(PROPOSAL_QUEUE);
 
         let listen = addresses
@@ -163,8 +160,7 @@ impl ServiceNode {
             storage.clone(),
             replay_through,
             proposal_rx,
-            committed.clone(),
-            failed.clone(),
+            progress_writer,
         )
         .unwrap();
 
@@ -172,8 +168,7 @@ impl ServiceNode {
             dir,
             service,
             storage,
-            committed,
-            failed,
+            progress,
             proposal_tx,
             engine: None,
             snapshot_gen: 0,
@@ -186,8 +181,7 @@ impl ServiceNode {
             next_sequence,
             self.proposal_tx.clone(),
             PROPOSAL_QUEUE,
-            self.committed.clone(),
-            self.failed.clone(),
+            self.progress.clone(),
         )
     }
 
@@ -274,7 +268,7 @@ fn drive_until_committed(nodes: &mut [ServiceNode], sequence: u64) {
         for node in nodes.iter_mut() {
             node.pump_apply();
         }
-        let committed = nodes[0].committed.load(Ordering::Acquire) >= sequence;
+        let committed = nodes[0].progress.sequence() >= sequence;
         let applied = nodes
             .iter()
             .all(|n| n.engine().applied_through() >= sequence);
@@ -357,9 +351,7 @@ fn services_sustain_decoupled_throughput() {
         last_sequence = nodes[0].engine_mut().submit(command, TS).unwrap().sequence;
         if i % 256 == 0 {
             let deadline = Instant::now() + DRIVE_TIMEOUT;
-            while last_sequence.saturating_sub(nodes[0].committed.load(Ordering::Acquire))
-                > IN_FLIGHT_WINDOW
-            {
+            while last_sequence.saturating_sub(nodes[0].progress.sequence()) > IN_FLIGHT_WINDOW {
                 for node in nodes.iter_mut() {
                     node.pump_apply();
                 }

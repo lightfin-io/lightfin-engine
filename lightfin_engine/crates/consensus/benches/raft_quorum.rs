@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,8 @@ use consensus::{DriverConfig, Peer, ReplicaDriver, WalStorage};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use engine::{
     AccountId, Command, CommandId, Engine, EngineConfig, MarketId, OrderId, OrderType, PlaceOrder,
-    Proposal, ReplicatedLog, SCALE, Side, SyncLevel, TimeInForce, VenueConfig, VenueId, WalTuning,
+    Proposal, ReplicatedLog, ReplicationProgress, SCALE, Side, SyncLevel, TimeInForce, VenueConfig,
+    VenueId, WalTuning,
 };
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
@@ -140,8 +141,7 @@ struct Node {
     sync: SyncLevel,
     driver: ReplicaDriver,
     storage: WalStorage,
-    committed: Arc<AtomicU64>,
-    failed: Arc<AtomicU64>,
+    progress: ReplicationProgress,
     proposal_tx: SyncSender<Proposal>,
     engine: Option<Engine>,
 }
@@ -198,8 +198,7 @@ impl Node {
     ) -> Self {
         let voters = vec![1, 2, 3];
         let storage = WalStorage::open(wal_config(&dir, sync), voters).unwrap();
-        let committed = Arc::new(AtomicU64::new(0));
-        let failed = Arc::new(AtomicU64::new(0));
+        let (progress, progress_writer) = ReplicationProgress::channel();
         let (proposal_tx, proposal_rx) = sync_channel(PROPOSAL_QUEUE);
         let listen = addresses[(id - 1) as usize].1;
         let peers = addresses
@@ -213,24 +212,16 @@ impl Node {
         let mut config = DriverConfig::new(id, listen, peers);
         config.bootstrap_campaign = id == 1;
 
-        let driver = ReplicaDriver::start(
-            config,
-            storage.clone(),
-            0,
-            proposal_rx,
-            committed.clone(),
-            failed.clone(),
-        )
-        .await
-        .unwrap();
+        let driver = ReplicaDriver::start(config, storage.clone(), 0, proposal_rx, progress_writer)
+            .await
+            .unwrap();
 
         Self {
             dir,
             sync,
             driver,
             storage,
-            committed,
-            failed,
+            progress,
             proposal_tx,
             engine: None,
         }
@@ -247,8 +238,7 @@ impl Node {
             self.storage.last_log_index() + 1,
             self.proposal_tx.clone(),
             PROPOSAL_QUEUE,
-            self.committed.clone(),
-            self.failed.clone(),
+            self.progress.clone(),
         );
         self.engine = Some(
             Engine::open_replicated(
@@ -347,7 +337,7 @@ impl Cluster {
     }
 
     async fn drive_until(&mut self, sequence: u64) {
-        while self.leader.committed.load(Ordering::Acquire) < sequence {
+        while self.leader.progress.sequence() < sequence {
             self.leader.pump().await;
             tokio::task::yield_now().await;
         }
@@ -392,7 +382,7 @@ impl Cluster {
 struct DecoupledCluster {
     _root: TempDir,
     engine: Engine,
-    committed: Arc<AtomicU64>,
+    progress: ReplicationProgress,
     leader_stop: Arc<AtomicBool>,
     leader_task: JoinHandle<()>,
     followers: [Follower; 2],
@@ -433,12 +423,12 @@ impl DecoupledCluster {
         let follower_counters = follower_1.driver.counters();
         let followers = [Follower::spawn(follower_1), Follower::spawn(follower_2)];
 
-        // Split the leader: its engine stays on this task to receive `submit`s,
-        // while its driver self-pumps in its own task, advancing `committed`.
+        // The leader's engine accepts submissions on this task while its
+        // driver advances the commit watermark on a separate task.
         let Node {
             mut driver,
             engine,
-            committed,
+            progress,
             ..
         } = leader;
         let leader_counters = driver.counters();
@@ -459,7 +449,7 @@ impl DecoupledCluster {
         let cluster = Self {
             _root: root,
             engine,
-            committed,
+            progress,
             leader_stop,
             leader_task,
             followers,
@@ -477,7 +467,7 @@ impl DecoupledCluster {
 
     async fn wait_committed(&self, sequence: u64) {
         let started = Instant::now();
-        while self.committed.load(Ordering::Acquire) < sequence {
+        while self.progress.sequence() < sequence {
             tokio::task::yield_now().await;
             assert!(
                 started.elapsed() < START_TIMEOUT,
@@ -500,9 +490,7 @@ impl DecoupledCluster {
             submitted += 1;
             last_sequence = self.engine.submit(command(submitted), 0).unwrap().sequence;
             if submitted % INGRESS_BATCH == 0 {
-                while last_sequence.saturating_sub(self.committed.load(Ordering::Acquire))
-                    > IN_FLIGHT_WINDOW
-                {
+                while last_sequence.saturating_sub(self.progress.sequence()) > IN_FLIGHT_WINDOW {
                     tokio::task::yield_now().await;
                 }
             }

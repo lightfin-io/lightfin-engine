@@ -50,16 +50,6 @@ entry of about 330 bytes.
   replayed duplicates.
 - Record before/after numbers with `order_hot_path` and the EC2 loadgen run.
 
-## Wake replicated commit waiters instead of polling
-
-On a replicated engine, `Commit::confirm` polls the shared commit index with
-`tokio::time::sleep(200µs)`. Tokio's timer has millisecond resolution, so each
-embedded caller waits at least 1 ms per poll. The UDP server does not use this
-path, but `submit_committed` and in-process embedders do.
-
-- Have the consensus driver signal commit-index advances (for example a
-  `tokio::sync::watch` alongside the atomic) and await that.
-
 ## Scale past one matching core
 
 The replication throughput plan deferred sharding to this list. One leader

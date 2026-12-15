@@ -46,12 +46,12 @@ pub mod error;
 mod ids;
 pub mod matching;
 pub mod record;
+mod replication;
 mod snapshots;
 pub mod state;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::Duration;
 
@@ -69,6 +69,7 @@ pub use ids::{
 pub use matching::OrderSide as Side;
 use record::{AmendedRecord, CancelledRecord, PlacedRecord, RecordedFill};
 pub use record::{Disposition, MarketChange, MarketStatus, OrderType, Record, TimeInForce};
+pub use replication::{ReplicationProgress, ReplicationProgressWriter};
 pub use snapshots::{CommittedSnapshots, SnapshotReadError, SnapshotView};
 use state::Books;
 pub use state::{EngineState, Lookup, OpenOrder, Outcome};
@@ -171,17 +172,14 @@ pub struct CommitWatermark(WatermarkSource);
 #[derive(Debug, Clone)]
 enum WatermarkSource {
     Local(DurableWatermark),
-    Shared {
-        committed: Arc<AtomicU64>,
-        failed: Arc<AtomicU64>,
-    },
+    Replicated(ReplicationProgress),
 }
 
 impl CommitWatermark {
     fn sequence(&self) -> u64 {
         match &self.0 {
             WatermarkSource::Local(durable) => durable.sequence(),
-            WatermarkSource::Shared { committed, .. } => committed.load(Ordering::Acquire),
+            WatermarkSource::Replicated(progress) => progress.sequence(),
         }
     }
 
@@ -194,7 +192,22 @@ impl CommitWatermark {
     pub fn failed(&self) -> bool {
         match &self.0 {
             WatermarkSource::Local(durable) => durable.failed(),
-            WatermarkSource::Shared { failed, .. } => failed.load(Ordering::Relaxed) != 0,
+            WatermarkSource::Replicated(progress) => progress.failed(),
+        }
+    }
+
+    async fn wait(&self, sequence: u64) -> Result<(), wal::WalError> {
+        match &self.0 {
+            WatermarkSource::Local(durable) => {
+                while !durable.reached(sequence) {
+                    if durable.failed() {
+                        return Err(wal::WalError::Closed);
+                    }
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+                Ok(())
+            }
+            WatermarkSource::Replicated(progress) => progress.wait(sequence).await,
         }
     }
 }
@@ -237,42 +250,37 @@ pub struct Proposal {
 /// The engine's write side of a consensus-replicated log.
 ///
 /// Appends become proposals on a bounded channel drained by the consensus
-/// driver; commitment is the driver's quorum commit index, not any local
-/// fsync. Constructed by the embedding process, which wires the same
-/// atomics and channel into the driver.
+/// driver, which publishes its quorum commit index through a progress channel.
+/// The embedding process connects both channels to the driver.
 pub struct ReplicatedLog {
     wal: Arc<Wal>,
     next_sequence: u64,
     proposals: SyncSender<Proposal>,
     proposal_capacity: usize,
-    committed: Arc<AtomicU64>,
-    failed: Arc<AtomicU64>,
+    progress: ReplicationProgress,
 }
 
 impl ReplicatedLog {
     /// `next_sequence` must be the replicated log's next index (its last
-    /// index + 1); `committed` and `failed` must be the same atomics the
-    /// consensus driver maintains.
+    /// index + 1). The consensus driver must own the write side of `progress`.
     pub fn new(
         wal: Arc<Wal>,
         next_sequence: u64,
         proposals: SyncSender<Proposal>,
         proposal_capacity: usize,
-        committed: Arc<AtomicU64>,
-        failed: Arc<AtomicU64>,
+        progress: ReplicationProgress,
     ) -> Self {
         Self {
             wal,
             next_sequence,
             proposals,
             proposal_capacity,
-            committed,
-            failed,
+            progress,
         }
     }
 
     fn append(&mut self, payload: Arc<[u8]>) -> Result<u64, EngineError> {
-        if self.failed.load(Ordering::Relaxed) != 0 {
+        if self.progress.failed() {
             return Err(wal::WalError::Closed.into());
         }
         let sequence = self.next_sequence;
@@ -310,43 +318,36 @@ impl Journal {
     fn commit_sequence(&self) -> u64 {
         match self {
             Journal::Local(wal) => wal.durable_sequence(),
-            Journal::Replicated(log) => log.committed.load(Ordering::Acquire),
+            Journal::Replicated(log) => log.progress.sequence(),
         }
     }
 
     fn commit_watermark(&self) -> CommitWatermark {
         match self {
             Journal::Local(wal) => CommitWatermark(WatermarkSource::Local(wal.watermark())),
-            Journal::Replicated(log) => CommitWatermark(WatermarkSource::Shared {
-                committed: log.committed.clone(),
-                failed: log.failed.clone(),
-            }),
+            Journal::Replicated(log) => {
+                CommitWatermark(WatermarkSource::Replicated(log.progress.clone()))
+            }
         }
     }
 
     fn failed(&self) -> bool {
         match self {
             Journal::Local(wal) => wal.write_failures() != 0,
-            Journal::Replicated(log) => {
-                log.failed.load(Ordering::Relaxed) != 0 || log.wal.write_failures() != 0
-            }
+            Journal::Replicated(log) => log.progress.failed() || log.wal.write_failures() != 0,
         }
     }
 }
 
-/// How a commit's progress toward commitment is observed. A fresh append
-/// owns its own [`DurabilityFuture`]; a deduplicated retry replays a record
-/// whose future is gone, so it watches the commit watermark instead - its
-/// outcome is exactly as committed as the original record it replays.
+/// Fresh local appends keep their own [`DurabilityFuture`]. Replicated appends
+/// and uncommitted retries wait on a shared commit watermark.
 #[derive(Debug)]
 enum CommitProgress {
     /// Already committed when the commit handle was created.
     Reached,
-    /// A fresh append awaiting its group commit. Single-instance, local
-    /// fsync *is* commitment; the replication phases resolve this only at
-    /// quorum commit.
+    /// A fresh local append awaiting its group fsync.
     AwaitingLocalFsync(DurabilityFuture),
-    /// A deduplicated retry of a record that has not yet committed.
+    /// An uncommitted replicated append or a retry awaiting the original.
     Watermark(CommitWatermark, u64),
 }
 
@@ -366,12 +367,7 @@ impl Commit {
                 durable.await.map_err(|_| wal::WalError::Closed)?;
             }
             CommitProgress::Watermark(watermark, sequence) => {
-                while !watermark.reached(sequence) {
-                    if watermark.failed() {
-                        return Err(wal::WalError::Closed.into());
-                    }
-                    tokio::time::sleep(Duration::from_micros(200)).await;
-                }
+                watermark.wait(sequence).await?;
             }
         }
         Ok(self.outcome)
@@ -942,10 +938,7 @@ impl Engine {
             }
             Journal::Replicated(log) => {
                 let sequence = log.append(bytes)?;
-                let watermark = CommitWatermark(WatermarkSource::Shared {
-                    committed: log.committed.clone(),
-                    failed: log.failed.clone(),
-                });
+                let watermark = self.journal.commit_watermark();
                 (sequence, CommitProgress::Watermark(watermark, sequence))
             }
         };

@@ -1143,13 +1143,105 @@ async fn self_trade_prevention_halts_the_walk_and_preserves_the_maker() {
     assert_eq!(engine.open_order(order(1, 1)).unwrap().quantity, qty(2));
 }
 
+#[test]
+fn replicated_confirmations_wake_without_a_timer() {
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::sync_channel;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use engine::{ReplicatedLog, ReplicationProgress};
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let wal = Arc::new(
+        wal::Wal::open(wal::WalConfig {
+            dir: config.dir.clone(),
+            segment_max_bytes: config.wal.segment_max_bytes,
+            flush_interval: config.wal.flush_interval,
+            max_batch: config.wal.max_batch,
+            queue_capacity: config.wal.queue_capacity,
+            sync: config.wal.sync,
+        })
+        .unwrap(),
+    );
+    let (progress, mut progress_writer) = ReplicationProgress::channel();
+    let (proposals, proposal_rx) = sync_channel(2);
+    let log = ReplicatedLog::new(wal, 1, proposals, 2, progress);
+    let mut engine = Engine::open_replicated(config, log, 0, true).unwrap();
+    let binding = proposal_rx.try_recv().unwrap();
+    let command = limit(
+        cmd(1, 1),
+        order(1, 1),
+        SELLER,
+        Side::Sell,
+        price(100),
+        qty(2),
+    );
+    let original = engine.submit(command.clone(), 0).unwrap();
+    let retry = engine.submit(command, 0).unwrap();
+    let proposal = proposal_rx.try_recv().unwrap();
+    assert_eq!(original.sequence, proposal.sequence);
+    assert_eq!(retry.sequence, proposal.sequence);
+    let outcome = original.outcome;
+    let mut original = pin!(original.confirm());
+    let mut retry = pin!(retry.confirm());
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut context = Context::from_waker(&waker);
+    assert!(original.as_mut().poll(&mut context).is_pending());
+    assert!(retry.as_mut().poll(&mut context).is_pending());
+
+    progress_writer.advance(binding.sequence);
+    assert!(original.as_mut().poll(&mut context).is_pending());
+    assert!(retry.as_mut().poll(&mut context).is_pending());
+    wakes.0.store(0, Ordering::Relaxed);
+
+    progress_writer.advance(proposal.sequence);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        original.poll(&mut context).map(Result::unwrap),
+        Poll::Ready(outcome)
+    );
+    assert_eq!(
+        retry.poll(&mut context).map(Result::unwrap),
+        Poll::Ready(outcome)
+    );
+
+    let command = limit(
+        cmd(1, 2),
+        order(1, 2),
+        SELLER,
+        Side::Sell,
+        price(100),
+        qty(1),
+    );
+    let mut pending = pin!(engine.submit_committed(command));
+    assert!(pending.as_mut().poll(&mut context).is_pending());
+    wakes.0.store(0, Ordering::Relaxed);
+    drop(progress_writer);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        pending.poll(&mut context),
+        Poll::Ready(Err(EngineError::Wal(wal::WalError::Closed)))
+    ));
+}
+
 #[tokio::test]
 async fn the_snapshot_reader_stops_at_commit_and_reloads_after_a_checkpoint() {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::sync_channel;
 
-    use engine::{ReplicatedLog, SnapshotReadError};
+    use engine::{ReplicatedLog, ReplicationProgress, SnapshotReadError};
 
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path());
@@ -1167,7 +1259,8 @@ async fn the_snapshot_reader_stops_at_commit_and_reloads_after_a_checkpoint() {
             0,
         )
         .unwrap();
-    let committed = Arc::new(AtomicU64::new(first.sequence));
+    let (progress, mut progress_writer) = ReplicationProgress::channel();
+    progress_writer.advance(first.sequence);
     first.confirm().await.unwrap();
     let second = writer
         .submit(
@@ -1202,15 +1295,8 @@ async fn the_snapshot_reader_stops_at_commit_and_reloads_after_a_checkpoint() {
     let (proposals, _) = sync_channel(1);
     let replica = Engine::open_replicated(
         config.clone(),
-        ReplicatedLog::new(
-            wal,
-            head + 1,
-            proposals,
-            1,
-            committed.clone(),
-            Arc::new(AtomicU64::new(0)),
-        ),
-        committed.load(Ordering::Acquire),
+        ReplicatedLog::new(wal, head + 1, proposals, 1, progress.clone()),
+        progress.sequence(),
         false,
     )
     .unwrap();
@@ -1232,7 +1318,7 @@ async fn the_snapshot_reader_stops_at_commit_and_reloads_after_a_checkpoint() {
         snapshots.read(0),
         Err(SnapshotReadError::Unavailable)
     ));
-    committed.store(head, Ordering::Release);
+    progress_writer.advance(head);
     assert_eq!(
         snapshots.read(head).unwrap().market(MARKET).unwrap(),
         writer.market_snapshot(MARKET).unwrap(),

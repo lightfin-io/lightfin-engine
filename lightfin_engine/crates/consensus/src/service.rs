@@ -12,8 +12,8 @@
 //! `docs/replication-throughput.md` (A1). The two threads communicate only
 //! through:
 //!
-//! - the existing proposal channel + `committed`/`failed` atomics (engine ->
-//!   driver and the watermark back);
+//! - the proposal channel (engine -> driver) and replication progress
+//!   watermark and notifications (driver -> engine);
 //! - [`DriverShared`], a small bag of atomics the driver republishes every
 //!   poll (role, term, leader, commit/last index, installed-snapshot marker);
 //! - a committed-entry channel (driver -> matching thread, for a follower or a
@@ -32,7 +32,7 @@ use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use engine::Proposal;
+use engine::{Proposal, ReplicationProgressWriter};
 
 use crate::{CommittedEntry, DriverConfig, DriverError, Idle, ReplicaDriver, WalStorage};
 
@@ -149,7 +149,7 @@ pub struct DriverService {
 impl DriverService {
     /// Spawn the service. Returns once the driver has started and published its
     /// initial state, so the caller can open its first engine from a consistent
-    /// [`DriverShared`]. `applied`, `proposals`, `committed`, and `failed` are
+    /// [`DriverShared`]. `applied`, `proposals`, and `progress` are
     /// the same values and channels that would be passed to
     /// [`ReplicaDriver::start`].
     pub fn spawn(
@@ -157,16 +157,14 @@ impl DriverService {
         storage: WalStorage,
         applied: u64,
         proposals: Receiver<Proposal>,
-        committed: Arc<AtomicU64>,
-        failed: Arc<AtomicU64>,
+        progress: ReplicationProgressWriter,
     ) -> Result<Self, DriverError> {
         Self::spawn_with_idle(
             config,
             storage,
             applied,
             proposals,
-            committed,
-            failed,
+            progress,
             Idle::default(),
         )
     }
@@ -176,8 +174,7 @@ impl DriverService {
         storage: WalStorage,
         applied: u64,
         proposals: Receiver<Proposal>,
-        committed: Arc<AtomicU64>,
-        failed: Arc<AtomicU64>,
+        progress: ReplicationProgressWriter,
         idle: Idle,
     ) -> Result<Self, DriverError> {
         let shared = Arc::new(DriverShared::default());
@@ -211,17 +208,16 @@ impl DriverService {
                     }
                 };
                 runtime.block_on(async move {
-                    let driver = match ReplicaDriver::start(
-                        config, storage, applied, proposals, committed, failed,
-                    )
-                    .await
-                    {
-                        Ok(driver) => driver,
-                        Err(error) => {
-                            let _ = start_tx.send(Err(error));
-                            return;
-                        }
-                    };
+                    let driver =
+                        match ReplicaDriver::start(config, storage, applied, proposals, progress)
+                            .await
+                        {
+                            Ok(driver) => driver,
+                            Err(error) => {
+                                let _ = start_tx.send(Err(error));
+                                return;
+                            }
+                        };
                     thread_shared.publish(&driver);
                     if start_tx.send(Ok(())).is_err() {
                         return; // The caller gave up; nothing to run.

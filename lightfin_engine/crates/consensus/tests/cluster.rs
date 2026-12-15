@@ -14,8 +14,6 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
@@ -23,7 +21,7 @@ use consensus::{DriverConfig, Peer, ReplicaDriver, VoterReplacement, WalStorage}
 use engine::{
     AccountId, Command, CommandId, Commit, Engine, EngineConfig, MarketChange, MarketId,
     MarketStatus, OrderId, OrderType, Outcome, PlaceOrder, Proposal, Rejection, ReplicatedLog,
-    SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
+    ReplicationProgress, SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
 };
 use lightfin_protocol::{AccountEvent, MarketEvent};
 use lightfin_transport::{RecoveryCursor, replay_private_events, replay_public_events};
@@ -140,8 +138,7 @@ struct Node {
     dir: PathBuf,
     driver: ReplicaDriver,
     storage: WalStorage,
-    committed: Arc<AtomicU64>,
-    failed: Arc<AtomicU64>,
+    progress: ReplicationProgress,
     proposal_tx: SyncSender<Proposal>,
     engine: Option<Engine>,
     confirmed_reads: Vec<(u64, u64)>,
@@ -181,8 +178,7 @@ impl Node {
             .recovered_hard_state()
             .commit
             .min(storage.last_log_index());
-        let committed = Arc::new(AtomicU64::new(0));
-        let failed = Arc::new(AtomicU64::new(0));
+        let (progress, progress_writer) = ReplicationProgress::channel();
         let (proposal_tx, proposal_rx) = std::sync::mpsc::sync_channel(PROPOSAL_QUEUE);
 
         let listen = addresses
@@ -213,8 +209,7 @@ impl Node {
             storage.clone(),
             replay_through,
             proposal_rx,
-            committed.clone(),
-            failed.clone(),
+            progress_writer,
         )
         .await
         .unwrap();
@@ -224,8 +219,7 @@ impl Node {
             dir,
             driver,
             storage,
-            committed,
-            failed,
+            progress,
             proposal_tx,
             engine: None,
             confirmed_reads: Vec::new(),
@@ -246,8 +240,7 @@ impl Node {
             next_sequence,
             self.proposal_tx.clone(),
             PROPOSAL_QUEUE,
-            self.committed.clone(),
-            self.failed.clone(),
+            self.progress.clone(),
         )
     }
 
@@ -383,7 +376,7 @@ impl Cluster {
         let sequence = commit.sequence;
         self.drive_until("command committed everywhere", |cluster| {
             cluster.nodes.iter().all(|node| {
-                node.committed.load(Ordering::Acquire) >= sequence
+                node.progress.sequence() >= sequence
                     && node
                         .engine
                         .as_ref()
@@ -512,7 +505,7 @@ async fn commits_stall_without_quorum_and_resume_when_a_follower_returns() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert!(
-        cluster.node(1).committed.load(Ordering::Acquire) < sequence,
+        cluster.node(1).progress.sequence() < sequence,
         "a minority leader must not commit"
     );
 
@@ -526,7 +519,7 @@ async fn commits_stall_without_quorum_and_resume_when_a_follower_returns() {
             cluster
                 .nodes
                 .iter()
-                .all(|node| node.committed.load(Ordering::Acquire) >= sequence)
+                .all(|node| node.progress.sequence() >= sequence)
         })
         .await;
     stalled.confirm().await.unwrap();

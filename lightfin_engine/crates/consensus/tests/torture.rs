@@ -6,16 +6,14 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use consensus::{DriverConfig, DriverError, Peer, ReplicaDriver, WalStorage};
 use engine::{
     AccountId, Command, CommandId, Commit, Engine, EngineConfig, MarketId, OrderId, OrderType,
-    PlaceOrder, Proposal, ReadError, ReplicatedLog, SCALE, Side, TimeInForce, VenueConfig, VenueId,
-    WalTuning,
+    PlaceOrder, Proposal, ReadError, ReplicatedLog, ReplicationProgress, SCALE, Side, TimeInForce,
+    VenueConfig, VenueId, WalTuning,
 };
 
 const ACCOUNT: AccountId = AccountId(10);
@@ -97,8 +95,7 @@ struct Node {
     dir: PathBuf,
     driver: ReplicaDriver,
     storage: WalStorage,
-    committed: Arc<AtomicU64>,
-    failed: Arc<AtomicU64>,
+    progress: ReplicationProgress,
     proposals: SyncSender<Proposal>,
     engine: Engine,
     leader_engine: bool,
@@ -112,8 +109,7 @@ impl Node {
             .recovered_hard_state()
             .commit
             .min(storage.last_log_index());
-        let committed = Arc::new(AtomicU64::new(0));
-        let failed = Arc::new(AtomicU64::new(0));
+        let (progress, progress_writer) = ReplicationProgress::channel();
         let (proposals, proposal_rx) = std::sync::mpsc::sync_channel(PROPOSAL_QUEUE);
         let listen = addresses.iter().find(|(peer, _)| *peer == id).unwrap().1;
         let peers = addresses
@@ -134,8 +130,7 @@ impl Node {
             storage.clone(),
             replay_through,
             proposal_rx,
-            committed.clone(),
-            failed.clone(),
+            progress_writer,
         )
         .await
         .unwrap();
@@ -144,8 +139,7 @@ impl Node {
             storage.last_log_index() + 1,
             proposals.clone(),
             PROPOSAL_QUEUE,
-            committed.clone(),
-            failed.clone(),
+            progress.clone(),
         );
         let engine =
             Engine::open_replicated(engine_config(&dir), log, replay_through, false).unwrap();
@@ -154,8 +148,7 @@ impl Node {
             dir,
             driver,
             storage,
-            committed,
-            failed,
+            progress,
             proposals,
             engine,
             leader_engine: false,
@@ -172,8 +165,7 @@ impl Node {
             self.storage.last_log_index() + 1,
             self.proposals.clone(),
             PROPOSAL_QUEUE,
-            self.committed.clone(),
-            self.failed.clone(),
+            self.progress.clone(),
         );
         self.engine =
             Engine::open_replicated(engine_config(&self.dir), log, replay_through, leader).unwrap();
@@ -321,8 +313,7 @@ impl Cluster {
         self.drive_until("command committed and applied", |cluster| {
             participants.iter().all(|id| {
                 let node = cluster.node(*id);
-                node.committed.load(Ordering::Acquire) >= sequence
-                    && node.engine.applied_through() >= sequence
+                node.progress.sequence() >= sequence && node.engine.applied_through() >= sequence
             })
         })
         .await;
@@ -421,7 +412,7 @@ async fn partition_matrix_preserves_quorum_and_visibility() {
         cluster
             .nodes
             .iter()
-            .all(|node| node.committed.load(Ordering::Acquire) < speculative_sequence)
+            .all(|node| node.progress.sequence() < speculative_sequence)
     );
     match cluster.node(leader).engine.market_snapshot(MARKET) {
         Err(ReadError::NotCommitted { .. }) => {}
@@ -516,11 +507,11 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
     let stalled = cluster.submit(1, resting_bid(1, 10));
     let sequence = stalled.sequence;
     let faults = cluster.node(1).storage.wal().fault_injector();
-    let committed = cluster.node(1).committed.clone();
+    let progress = cluster.node(1).progress.clone();
     faults.stall();
     let release = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(committed.load(Ordering::Acquire) < sequence);
+        assert!(progress.sequence() < sequence);
         faults.resume();
     });
     let started = Instant::now();
@@ -530,8 +521,7 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
     cluster
         .drive_until("leader resumes and commits", |cluster| {
             cluster.nodes.iter().all(|node| {
-                node.committed.load(Ordering::Acquire) >= sequence
-                    && node.engine.applied_through() >= sequence
+                node.progress.sequence() >= sequence && node.engine.applied_through() >= sequence
             })
         })
         .await;
@@ -558,8 +548,7 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
     cluster
         .drive_until("healthy pair commits through follower stall", |cluster| {
             cluster.nodes.iter().all(|node| {
-                node.committed.load(Ordering::Acquire) >= sequence
-                    && node.engine.applied_through() >= sequence
+                node.progress.sequence() >= sequence && node.engine.applied_through() >= sequence
             })
         })
         .await;
@@ -595,8 +584,8 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
             "follower never encountered ENOSPC"
         );
     }
-    assert_eq!(cluster.node(3).failed.load(Ordering::Acquire), 1);
-    while cluster.node(1).committed.load(Ordering::Acquire) < sequence
+    assert!(cluster.node(3).progress.failed());
+    while cluster.node(1).progress.sequence() < sequence
         || cluster.node(2).engine.applied_through() < sequence
     {
         cluster.node_mut(1).pump().await.unwrap();
@@ -620,9 +609,9 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
     let failed = cluster.submit(1, resting_bid(1, 10));
     let sequence = failed.sequence;
     assert!(cluster.node_mut(1).pump().await.is_err());
-    assert_eq!(cluster.node(1).failed.load(Ordering::Acquire), 1);
+    assert!(cluster.node(1).progress.failed());
     assert!(failed.confirm().await.is_err());
-    assert!(cluster.node(1).committed.load(Ordering::Acquire) < sequence);
+    assert!(cluster.node(1).progress.sequence() < sequence);
     assert!(matches!(
         cluster.node(1).engine.market_snapshot(MARKET),
         Err(ReadError::WalFailed)
@@ -668,7 +657,7 @@ async fn crash_boundaries_and_rolling_restarts_preserve_the_ack_invariant() {
     let sequence = durable.sequence;
     cluster.node_mut(1).pump().await.unwrap();
     assert!(cluster.node(1).storage.last_log_index() >= sequence);
-    assert!(cluster.node(1).committed.load(Ordering::Acquire) < sequence);
+    assert!(cluster.node(1).progress.sequence() < sequence);
     assert!(matches!(
         cluster.node(1).engine.market_snapshot(MARKET),
         Err(ReadError::NotCommitted { .. })

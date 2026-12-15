@@ -1,12 +1,11 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engine::{
-    AccountId, Engine, EngineConfig, GatewayConfig, GatewayPermission, ReplicatedLog, VenueConfig,
-    VenueId, WalTuning,
+    AccountId, Engine, EngineConfig, GatewayConfig, GatewayPermission, ReplicatedLog,
+    ReplicationProgress, VenueConfig, VenueId, WalTuning,
 };
 use lightfin_protocol::{
     AccountEvent, EventFrame, Frame, MAX_PACKED_DATAGRAM_LEN, MarketDefinition, MarketEvent,
@@ -224,10 +223,9 @@ fn uncommitted_replica_state_is_never_acknowledged_or_published() {
         })
         .unwrap(),
     );
-    let committed = Arc::new(AtomicU64::new(0));
-    let failed = Arc::new(AtomicU64::new(0));
+    let (progress, mut progress_writer) = ReplicationProgress::channel();
     let (proposal_tx, _proposal_rx) = std::sync::mpsc::sync_channel(8);
-    let log = ReplicatedLog::new(wal, 1, proposal_tx, 8, committed.clone(), failed);
+    let log = ReplicatedLog::new(wal, 1, proposal_tx, 8, progress.clone());
     // No binding proposal in this synthetic harness: sequence one is the
     // command whose visibility gate we control directly.
     let engine = Engine::open_replicated(config, log, 0, false).unwrap();
@@ -269,7 +267,7 @@ fn uncommitted_replica_state_is_never_acknowledged_or_published() {
         assert!(Instant::now() < deadline, "server did not ingest command");
     }
     assert_eq!(server.engine().applied_through(), 1);
-    assert_eq!(committed.load(Ordering::Acquire), 0);
+    assert_eq!(progress.sequence(), 0);
 
     // Repeated polls cannot cross the commit gate: neither the command-plane
     // acknowledgement nor its private placement event exists externally.
@@ -289,7 +287,7 @@ fn uncommitted_replica_state_is_never_acknowledged_or_published() {
     // stage: pending effects from the old term are discarded. Even a later
     // watermark change cannot make this deposed process publish them.
     server.set_leadership(false, 2, 2, None);
-    committed.store(1, Ordering::Release);
+    progress_writer.advance(1);
     server.poll(1_700_000_000_000).unwrap();
     assert!(matches!(
         venue.recv_from(&mut bytes),
@@ -317,16 +315,9 @@ async fn replay_ignores_a_persisted_trade_overwritten_after_failover() {
         .unwrap(),
     );
     wal.set_term(1);
-    let committed = Arc::new(AtomicU64::new(0));
+    let (progress, mut progress_writer) = ReplicationProgress::channel();
     let (proposal_tx, proposal_rx) = std::sync::mpsc::sync_channel(8);
-    let log = ReplicatedLog::new(
-        wal.clone(),
-        1,
-        proposal_tx,
-        8,
-        committed.clone(),
-        Arc::default(),
-    );
+    let log = ReplicatedLog::new(wal.clone(), 1, proposal_tx, 8, progress);
     let mut engine = Engine::open_replicated(config, log, 0, true).unwrap();
 
     let cmd_id = engine::CommandId::from_u64;
@@ -358,7 +349,7 @@ async fn replay_ignores_a_persisted_trade_overwritten_after_failover() {
             proposal.sequence
         );
     }
-    committed.store(resting.sequence, Ordering::Release);
+    progress_writer.advance(resting.sequence);
 
     let trade = engine
         .submit(place(2, taker, engine::Side::Buy), 0)
@@ -409,7 +400,7 @@ async fn replay_ignores_a_persisted_trade_overwritten_after_failover() {
         wal.append_durable(Vec::new()).await.unwrap(),
         trade.sequence
     );
-    committed.store(trade.sequence, Ordering::Release);
+    progress_writer.advance(trade.sequence);
     let cursor = Some(RecoveryCursor::after_record(resting.sequence));
     assert_eq!(
         replay_public_events(&log, cursor, |_| panic!("unexpected market event"))
@@ -440,16 +431,9 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
         })
         .unwrap(),
     );
-    let committed = Arc::new(AtomicU64::new(0));
+    let (progress, mut progress_writer) = ReplicationProgress::channel();
     let (proposal_tx, _proposal_rx) = std::sync::mpsc::sync_channel(8);
-    let log = ReplicatedLog::new(
-        wal,
-        1,
-        proposal_tx,
-        8,
-        committed.clone(),
-        Arc::new(AtomicU64::new(0)),
-    );
+    let log = ReplicatedLog::new(wal, 1, proposal_tx, 8, progress);
     let engine = Engine::open_replicated(config, log, 0, false).unwrap();
     let mut server = UdpServer::bind(
         "127.0.0.1:0",
@@ -498,7 +482,7 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     );
 
     // Both acks release at the same commit and share one datagram.
-    committed.store(2, Ordering::Release);
+    progress_writer.advance(2);
     let polled = server.poll(1_700_000_000_000).unwrap();
     assert_eq!(polled.sent, 2);
     let (received, _) = venue.recv_from(&mut bytes).unwrap();

@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -43,7 +43,7 @@ use consensus::{
     CommittedEntry, DriverConfig, DriverService, DriverShared, Idle, Peer, VoterReplacement,
     WalStorage,
 };
-use engine::{Engine, EngineConfig, ReplicatedLog, VenueConfig};
+use engine::{Engine, EngineConfig, ReplicatedLog, ReplicationProgress, VenueConfig};
 use lightfin_transport::{MarketDataPublisher, PrivateDataPublisher, UdpServer, UdpServerConfig};
 
 /// Mirrors the WAL queue bound: proposals waiting for the consensus driver.
@@ -432,8 +432,7 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
         .commit
         .min(storage.last_log_index());
 
-    let committed = Arc::new(AtomicU64::new(0));
-    let failed = Arc::new(AtomicU64::new(0));
+    let (progress, progress_writer) = ReplicationProgress::channel();
     let (proposal_tx, proposal_rx) = std::sync::mpsc::sync_channel(PROPOSAL_QUEUE_CAPACITY);
 
     let mut driver_config = DriverConfig::new(node_id, repl_bind, consensus_peers);
@@ -448,8 +447,7 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
         storage.clone(),
         replay_through,
         proposal_rx,
-        committed.clone(),
-        failed.clone(),
+        progress_writer,
         idle(args),
     )
     .context("starting consensus service")?;
@@ -463,8 +461,7 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
         &storage,
         &engine_config,
         &proposal_tx,
-        &committed,
-        &failed,
+        &progress,
     )?;
     let mut server = build_server(follower, args)?;
     server.set_leader(false);
@@ -504,14 +501,8 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
         let current_gen = shared.installed_snapshot_generation();
         if current_gen != snapshot_gen {
             snapshot_gen = current_gen;
-            let follower = open_follower_engine(
-                shared,
-                &storage,
-                &engine_config,
-                &proposal_tx,
-                &committed,
-                &failed,
-            )?;
+            let follower =
+                open_follower_engine(shared, &storage, &engine_config, &proposal_tx, &progress)?;
             server.swap_engine(follower);
             serving = false;
             tracing::warn!(
@@ -526,14 +517,8 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
         // rebuilds a follower engine from the committed prefix - discarding
         // the speculative suffix it can no longer commit - and stops serving.
         if serving && !shared.is_leader() {
-            let follower = open_follower_engine(
-                shared,
-                &storage,
-                &engine_config,
-                &proposal_tx,
-                &committed,
-                &failed,
-            )?;
+            let follower =
+                open_follower_engine(shared, &storage, &engine_config, &proposal_tx, &progress)?;
             server.swap_engine(follower);
             serving = false;
             tracing::warn!(
@@ -541,14 +526,8 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
                 "stepped down; rebuilt engine from the committed prefix"
             );
         } else if !serving && shared.leader_ready() {
-            let leader = open_leader_engine(
-                shared,
-                &storage,
-                &engine_config,
-                &proposal_tx,
-                &committed,
-                &failed,
-            )?;
+            let leader =
+                open_leader_engine(shared, &storage, &engine_config, &proposal_tx, &progress)?;
             server.swap_engine(leader);
             // The feed stream epoch is the raft term: a new leader is a new
             // epoch, so consumers resume from their applied WAL cursor.
@@ -656,16 +635,14 @@ fn open_leader_engine(
     storage: &WalStorage,
     config: &EngineConfig,
     proposals: &std::sync::mpsc::SyncSender<engine::Proposal>,
-    committed: &Arc<AtomicU64>,
-    failed: &Arc<AtomicU64>,
+    progress: &ReplicationProgress,
 ) -> anyhow::Result<engine::Engine> {
     let log = ReplicatedLog::new(
         storage.shared_wal(),
         shared.last_index() + 1,
         proposals.clone(),
         PROPOSAL_QUEUE_CAPACITY,
-        committed.clone(),
-        failed.clone(),
+        progress.clone(),
     );
     engine::Engine::open_replicated(config.clone(), log, shared.commit_index(), true)
         .context("opening leader engine")
@@ -680,8 +657,7 @@ fn open_follower_engine(
     storage: &WalStorage,
     config: &EngineConfig,
     proposals: &std::sync::mpsc::SyncSender<engine::Proposal>,
-    committed: &Arc<AtomicU64>,
-    failed: &Arc<AtomicU64>,
+    progress: &ReplicationProgress,
 ) -> anyhow::Result<engine::Engine> {
     let replay_through = shared.commit_index().min(storage.last_log_index());
     let log = ReplicatedLog::new(
@@ -689,8 +665,7 @@ fn open_follower_engine(
         storage.last_log_index() + 1,
         proposals.clone(),
         PROPOSAL_QUEUE_CAPACITY,
-        committed.clone(),
-        failed.clone(),
+        progress.clone(),
     );
     engine::Engine::open_replicated(config.clone(), log, replay_through, false)
         .context("opening follower engine")

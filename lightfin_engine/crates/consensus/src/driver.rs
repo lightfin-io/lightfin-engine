@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use engine::Proposal;
+use engine::{Proposal, ReplicationProgressWriter};
 use prost::Message as _;
 use raft::prelude::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, Config as RaftConfig,
@@ -205,8 +205,7 @@ pub struct ReplicaDriver {
     /// failure while leaving the replica itself alive and ticking.
     blocked_peers: HashSet<u64>,
     proposals: Receiver<Proposal>,
-    committed: Arc<AtomicU64>,
-    failed: Arc<AtomicU64>,
+    progress: ReplicationProgressWriter,
     last_tick: Instant,
     last_campaign: Option<Instant>,
     shed_messages: u64,
@@ -234,15 +233,14 @@ pub struct ReplicaDriver {
 impl ReplicaDriver {
     /// Starts the node: binds the replication listener, spawns the peer
     /// tasks, and initializes raft with `applied` (the engine's recovered
-    /// `applied_through`). `proposals`, `committed`, and `failed` are the
-    /// channel and atomics shared with the engine's [`engine::ReplicatedLog`].
+    /// `applied_through`). The proposal and progress channels connect the
+    /// driver to the engine's [`engine::ReplicatedLog`].
     pub async fn start(
         config: DriverConfig,
         storage: WalStorage,
         applied: u64,
         proposals: Receiver<Proposal>,
-        committed: Arc<AtomicU64>,
-        failed: Arc<AtomicU64>,
+        mut progress: ReplicationProgressWriter,
     ) -> Result<Self, DriverError> {
         let raft_config = RaftConfig {
             id: config.node_id,
@@ -296,8 +294,6 @@ impl ReplicaDriver {
                 return Err(DriverError::InvalidReplacement);
             }
         }
-        committed.store(node.raft.raft_log.committed, Ordering::Release);
-
         let listener = TcpListener::bind(config.listen).await?;
         let (inbox_tx, inbox_rx) = mpsc::channel(4096);
         let known_peers = config.peers.iter().map(|peer| peer.id).collect();
@@ -313,6 +309,7 @@ impl ReplicaDriver {
             ));
             peers.insert(peer.id, outbound_tx);
         }
+        progress.advance(node.raft.raft_log.committed);
 
         Ok(Self {
             node,
@@ -327,8 +324,7 @@ impl ReplicaDriver {
             peers,
             blocked_peers: HashSet::new(),
             proposals,
-            committed,
-            failed,
+            progress,
             last_tick: Instant::now(),
             last_campaign: None,
             shed_messages: 0,
@@ -354,6 +350,14 @@ impl ReplicaDriver {
     /// catching-up leader; a live leader already applied them at propose
     /// time and `apply_committed` skips them).
     pub async fn poll(&mut self) -> Result<Vec<CommittedEntry>, DriverError> {
+        let result = self.poll_inner().await;
+        if result.is_err() {
+            self.progress.fail();
+        }
+        result
+    }
+
+    async fn poll_inner(&mut self) -> Result<Vec<CommittedEntry>, DriverError> {
         let poll_start = Instant::now();
         self.counters.polls.fetch_add(1, Ordering::Relaxed);
         while self.last_tick.elapsed() >= self.tick_interval {
@@ -434,7 +438,6 @@ impl ReplicaDriver {
             let mut entries = Vec::new();
             while let Ok(proposal) = self.proposals.try_recv() {
                 if proposal.sequence != next_index {
-                    self.fail();
                     return Err(DriverError::ProposalDiverged {
                         expected: proposal.sequence,
                         assigned: next_index,
@@ -454,13 +457,9 @@ impl ReplicaDriver {
                 };
                 message.set_msg_type(MessageType::MsgPropose);
                 message.set_entries(entries);
-                if let Err(error) = self.node.step(message) {
-                    self.fail();
-                    return Err(error.into());
-                }
+                self.node.step(message)?;
                 let assigned = self.node.raft.raft_log.last_index();
                 if assigned != next_index - 1 {
-                    self.fail();
                     return Err(DriverError::ProposalDiverged {
                         expected: next_index - 1,
                         assigned,
@@ -514,10 +513,7 @@ impl ReplicaDriver {
         // entries and hard state, exactly the order raft requires.
         if !ready.snapshot().is_empty() {
             let snapshot = ready.snapshot().clone();
-            if let Err(error) = self.storage.install_snapshot(&snapshot).await {
-                self.fail();
-                return Err(error.into());
-            }
+            self.storage.install_snapshot(&snapshot).await?;
             self.installed_snapshot = Some(snapshot.get_metadata().index);
             self.waiting_for_snapshot = false;
             self.joint_membership = !snapshot
@@ -535,10 +531,7 @@ impl ReplicaDriver {
         // payloads can move into the WAL.
         let entries = ready.take_entries();
         let appended = entries.len() as u64;
-        if let Err(error) = self.storage.append(entries).await {
-            self.fail();
-            return Err(error.into());
-        }
+        self.storage.append(entries).await?;
         if appended > 0 {
             self.counters
                 .append_entries
@@ -549,10 +542,7 @@ impl ReplicaDriver {
         }
         if let Some(hard_state) = ready.hs() {
             let hard_state = hard_state.clone();
-            if let Err(error) = self.storage.set_hard_state(&hard_state) {
-                self.fail();
-                return Err(error.into());
-            }
+            self.storage.set_hard_state(&hard_state)?;
         }
         self.apply_committed(ready.take_committed_entries(), &mut committed_entries)?;
         self.dispatch(ready.take_persisted_messages());
@@ -567,10 +557,7 @@ impl ReplicaDriver {
                 vote: self.node.raft.vote,
                 commit,
             };
-            if let Err(error) = self.storage.set_hard_state(&hard_state) {
-                self.fail();
-                return Err(error.into());
-            }
+            self.storage.set_hard_state(&hard_state)?;
         }
         self.apply_committed(light.take_committed_entries(), &mut committed_entries)?;
         self.dispatch(light.take_messages());
@@ -582,7 +569,7 @@ impl ReplicaDriver {
         }
 
         let commit_now = self.node.raft.raft_log.committed;
-        self.committed.fetch_max(commit_now, Ordering::Release);
+        self.progress.advance(commit_now);
         if self.commit_trace && commit_now > self.last_commit_index {
             let now = Instant::now();
             let gap = now.duration_since(self.last_commit_at);
@@ -727,10 +714,6 @@ impl ReplicaDriver {
             task.abort();
             let _ = task.await;
         }
-    }
-
-    fn fail(&mut self) {
-        self.failed.store(1, Ordering::Release);
     }
 
     fn propose_membership_change(&mut self) -> Result<(), DriverError> {
