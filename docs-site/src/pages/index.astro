@@ -1,6 +1,7 @@
 ---
 import { Code, Icon } from '@astrojs/starlight/components';
 import logo from '../assets/fin.svg';
+import Analytics from '../components/Analytics.astro';
 import SignalWave from '../components/SignalWave.astro';
 import '../styles/landing.css';
 
@@ -22,6 +23,7 @@ const features = [
 <!doctype html>
 <html lang="en" data-theme="dark">
   <head>
+    <Analytics />
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="Lightfin is a low-latency Rust matching engine with durable order execution and replayable outcomes." />
